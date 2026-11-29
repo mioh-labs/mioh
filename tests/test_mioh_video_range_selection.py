@@ -11,7 +11,11 @@ def test_mioh_build_includes_native_range_selector():
     assert '"$PACKAGE_DIR/MiohVideoRangeSelection.swift"' in build
     for label in ("ここを開始に", "ここを終了に", "選択時間（長さ）", "動画全体を選択"):
         assert label in source
-    assert "VideoPlayer(player: preview.player)" in source
+    assert "MiohVideoPreviewSurface(player: preview.player)" in source
+    assert "view.controlsStyle = .none" in source
+    for seconds in ("skipButton(-10,", "skipButton(-1,", "skipButton(1,", "skipButton(10,"):
+        assert seconds in source
+    assert ".overlay(alignment: .bottom)" in source
     assert "step: 0.01" in source
     assert 'Slider(value: binding, in: 0...safeDuration' in source
 

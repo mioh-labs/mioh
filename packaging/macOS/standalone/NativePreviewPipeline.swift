@@ -16,6 +16,8 @@ private let prototypeSize = 160
 private let restorationSize = 256
 private let candidateCount = 8400
 private let maximumTemporalBatchFrames = 180
+/// A clip is one ROI Refine scene; without BasicVSR++ (pass-through restoration) it can be much longer.
+private let maximumPassthroughTemporalBatchFrames = 1200
 private let maximumInternalExportSegmentSeconds = 60.0
 
 private func makeMetalBackedCIContext() -> CIContext {
@@ -56,6 +58,8 @@ private struct NativePreviewConfiguration: Decodable {
   let decodeEndNanoseconds: Int64?
   let outputCoreStartNanoseconds: Int64?
   let outputCoreEndNanoseconds: Int64?
+  let sceneFrames: Int?
+  let scenePreviousPTS: Int64?
   let workerMode: Bool?
   let jobID: String?
   let attemptID: String?
@@ -105,12 +109,37 @@ private struct NativePreviewConfiguration: Decodable {
   /// exceeds `roiRefineDistillMinimumCrop` source pixels (default 512). Absent: no Distill layer.
   let roiRefineDistillModel: String?
   let roiRefineDistillMinimumCrop: Int?
+  /// How much of Distill's detail the layer adds, 0...1 (absent: all of it).
+  let roiRefineDistillStrength: Float?
   /// Largest internal LTX canvas. Absent defaults to 512; 1024 is an explicit opt-in.
   let roiRefineMaximumWindowSide: Int?
   /// Clean continuation frames carried between adjacent 33-frame LTX windows.
   let roiRefineConditionFrames: Int?
   /// Denoising steps per LTX window, 1...8. Absent defaults to the pack's 2.
   let roiRefineSteps: Int?
+  /// Match the refined ROI's coarse colour to the BasicVSR++ crop (matchSwiftVRColour). Absent defaults to true.
+  let roiRefineColourMatch: Bool?
+  let roiRefineOutputCorrections: Bool?
+  let roiRefineTemporalNoiseCorrelation: Float?
+  let roiRefineSeed: Int?
+  let roiRefineMemoryFirst: Bool?
+  let roiRefineMLXCacheMiB: Int?
+  let roiRefineRingCapacity: Int?
+  let roiRefineAlignedVAE: Bool?
+  let roiRefinePruneTokens: Bool?
+  let roiRefineTensorOpsTile: String?
+  let roiRefinePreserveRestoration: Bool?
+  let roiRefineMaximumNoiseSigma: Float?
+
+  /// Frames per LTX window (8n + 1). Absent defaults to 33; longer needs the pack's constants-f<frames>.
+  let roiRefineWindowFrames: Int?
+  /// Step between overlapping LTX window starts in frames (8n), the windows averaged in latent space after every
+  /// denoising step. Absent or 0: windows chained on the previous window's last frames.
+  let roiRefineWindowHop: Int?
+  /// CFG / STG / guidance rescale for ROI Refine (ltx-trainer validation: 3 / 1 / 0.7). Absent: 1 / 0 / 0 (off).
+  let roiRefineCFGScale: Float?
+  let roiRefineSTGScale: Float?
+  let roiRefineGuidanceRescale: Float?
   let detectionEmptyLookahead: Int?
   let detectionMaskReuseSkipFrames: Int?
   let detectFaceMosaics: Bool?
@@ -467,6 +496,11 @@ private struct PTSFrameRateGate: Sendable {
   init(numerator: Int, denominator: Int) {
     self.numerator = Double(max(1, numerator))
     denominatorNanoseconds = Double(max(1, denominator)) * 1_000_000_000
+  }
+
+  init(numerator: Int, denominator: Int, previousPTS: Int64?) {
+    self.init(numerator: numerator, denominator: denominator)
+    if let previousPTS { _ = accepts(previousPTS) }
   }
 
   mutating func accepts(_ ptsNanoseconds: Int64) -> Bool {
@@ -2691,6 +2725,7 @@ private final class CoreAIDetector: NativeDetecting {
   }
 }
 
+#if !MIOH_PORTABLE_COREAI
 /// Native RF-DETR Seg adapter. The model uses a
 /// direct square resize, ImageNet normalization, normalized cx/cy/w/h boxes,
 /// and one low-resolution logit mask per query. This intentionally does not
@@ -3026,6 +3061,8 @@ private final class RFDETRDetector: NativeDetecting {
   }
 }
 
+#endif
+
 /// Export the detector's exact binary region, independently of scene/ROI
 /// selection. Do not mistake a restoration crop rectangle for a mosaic mask.
 private func detectionMaskJSONRegion(
@@ -3289,6 +3326,24 @@ private struct IntBox: Hashable {
     )
   }
 
+  /// A scene is restored at the scale of its largest crop. A track that
+  /// took a box around several mosaics restored its own mosaic at half the
+  /// resolution for the whole scene, and SwiftVR's smoothed view slid off
+  /// the mosaic (a private sample, 142 s: the mosaic stayed unrestored). Two boxes
+  /// may share a scene unless the larger one's crop would make the
+  /// restoration more than 1.5x coarser; crops within the 256 px grid are
+  /// restored at native resolution either way.
+  func keepsRestorationScale(_ other: IntBox) -> Bool {
+    func cropSide(_ box: IntBox) -> Int {
+      let side = max(box.width, box.height)
+      return side + 2 * max(20, Int(Float(side) * 0.06))
+    }
+    let larger = max(cropSide(self), cropSide(other))
+    let smaller = min(cropSide(self), cropSide(other))
+    return larger <= restorationSize
+      || Float(larger) <= 1.5 * Float(max(smaller, restorationSize))
+  }
+
   func intersectionOverUnion(_ other: IntBox) -> Float {
     let width = min(right, other.right) - max(left, other.left) + 1
     let height = min(bottom, other.bottom) - max(top, other.top) + 1
@@ -3332,6 +3387,14 @@ private extension NativeRestoring {
       preparationSeconds: preparationSeconds
     )
   }
+}
+
+/// Restoration without a model: every crop comes back as it went in. mioh's mosaic-only restoration model uses it, so
+/// BasicVSR++ is not run at all and the generation stage works from the original mosaic crop alone.
+private let passthroughRestorationRunnerName = "passthrough"
+
+private final class PassthroughRestorer: NativeRestoring, @unchecked Sendable {
+  func restore(_ frames: [Float16], frameCount: Int) throws -> [Float16] { frames }
 }
 
 private final class VariableRestorerBridge: NativeRestoring, @unchecked Sendable {
@@ -3771,6 +3834,10 @@ private struct NativeEnhancerFrame {
   /// Width of the inward fade of the enhancer's effect, as a fraction of the
   /// crop's short side. 0 keeps the default seam taper of at most 4 px.
   var featherFraction: Float = 0
+  /// The enhancer redrew past the mask (ROI Refine draws the mask grown by LTX_ROI_MASK_GROW): its output takes
+  /// full weight wherever the composite blend reaches, instead of fading in from the mask edge, so the outer mosaic
+  /// blocks a detection misses are replaced by it rather than by the BasicVSR++ base.
+  var coversCompositeBlend = false
 }
 
 /// Optional second restoration lane used only by Expert ROI mode. Each frame
@@ -4093,6 +4160,12 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     return pool
   }
 
+  /// Mosaic blocks a scene's box must cover to be restored (MIOH_TINY_MOSAIC_BLOCKS; 0 keeps every size).
+  private static let tinyMosaicBlocks: Float = {
+    let value = ProcessInfo.processInfo.environment["MIOH_TINY_MOSAIC_BLOCKS"].flatMap(Float.init) ?? 3
+    return max(0, min(16, value))
+  }()
+
   /// Scenes the detector produced from something that is not a mosaic are not restored, so they neither paste a
   /// BasicVSR++ patch into a clean picture nor cost a ROI Refine scene. Measured on a 10-minute stretch without
   /// mosaics (28 false scenes) and a stretch with real ones (9 scenes), these three rules removed 87% of the false
@@ -4101,9 +4174,13 @@ private final class NativeFrameProcessor: @unchecked Sendable {
   ///   kept: their neighbour may be in the next batch);
   /// - never reaching confidence 0.5 (false scenes peaked around 0.3, real ones at 0.6-0.96);
   /// - small, in a corner and not moving: a studio logo or watermark (a real mosaic moves with its subject).
-  private static func droppingFalseDetectionScenes(_ scenes: [NativeScene], detected: [DetectedFrame])
-    -> [NativeScene]
-  {
+  /// A fourth rule drops what is only one or two mosaic blocks across, brief, alone and not confidently detected, the
+  /// size of a false hit on a single square.
+  /// A fifth drops short scenes standing alone: false ones came minutes apart at 5-43 frames, while a real mosaic came
+  /// in an unbroken run. A scene reaching the batch's end is kept, since it may go on in the next batch.
+  private static func droppingFalseDetectionScenes(
+    _ scenes: [NativeScene], detected: [DetectedFrame], blockSize: Int?, precededByScenes: Bool, dropsLoneScenes: Bool
+  ) -> [NativeScene] {
     guard let first = detected.first else { return scenes }
     let width = Float(CVPixelBufferGetWidth(first.frame.pixelBuffer))
     let height = Float(CVPixelBufferGetHeight(first.frame.pixelBuffer))
@@ -4131,27 +4208,61 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       let still = max(xs.max()! - xs.min()!, ys.max()! - ys.min()!) <= 0.01 * width
       return nearSide && nearEnd && small && still
     }
-    var isolated = 0, weak = 0, logos = 0
-    let kept = scenes.filter { scene in
+    var isolated = 0, weak = 0, logos = 0, tiny = 0, loneScenes = 0
+    func report(_ scene: NativeScene, _ reason: String) {
+      guard let first = scene.frames.first else { return }
+      let boxes = scene.frames.map { $0.box.width * $0.box.height }.sorted()
+      let middle = scene.frames[scene.frames.count / 2].box
+      let seconds = Double(first.ptsNanoseconds) / 1_000_000_000
+      FileHandle.standardError.write(Data(String(
+        format: "Detection: dropped %.2fs %d frames, box %dx%d (median area %d), confidence %.2f: %@\n",
+        seconds, scene.frames.count, middle.width, middle.height, boxes[boxes.count / 2],
+        scene.frames.map(confidence).max() ?? 0, reason).utf8))
+    }
+    let candidates = scenes.filter { scene in
       if scene.frames.count == 1, let index = scene.frames.first?.batchIndex,
         empty(index - 1) == true, empty(index + 1) == true
       {
         isolated += 1
+        report(scene, "isolated")
         return false
       }
       if (scene.frames.map(confidence).max() ?? 0) < 0.5 {
         weak += 1
+        report(scene, "low confidence")
         return false
       }
       if cornerLogo(scene) {
         logos += 1
+        report(scene, "still corner")
         return false
       }
       return true
     }
-    if isolated + weak + logos > 0 {
+    let lastIndex = detected.count - 1
+    let kept = !dropsLoneScenes ? candidates : candidates.filter { scene in
+      let alone = !precededByScenes && candidates.count == 1
+      // a real mosaic can show a small box too, beside others or with a confident detection
+      if alone, scene.frames.count < ROIRefineMosaicBlock.shortSceneFrames,
+        (scene.frames.map(confidence).max() ?? 0) < ROIRefineMosaicBlock.confidentDetection,
+        ROIRefineMosaicBlock.isTiny(
+          boxAreas: scene.frames.map { $0.box.width * $0.box.height },
+          block: blockSize ?? ROIRefineMosaicBlock.typicalBlock(frameHeight: Int(height)),
+          blocks: tinyMosaicBlocks)
+      {
+        tiny += 1
+        report(scene, "tiny")
+        return false
+      }
+      let lone = alone && scene.frames.last.map { $0.batchIndex < lastIndex } == true
+      guard ROIRefineMosaicBlock.isLoneShort(frames: scene.frames.count, alone: lone) else { return true }
+      loneScenes += 1
+      report(scene, "short lone")
+      return false
+    }
+    if isolated + weak + logos + tiny + loneScenes > 0 {
       FileHandle.standardError.write(Data(
-        "Detection: ignored \(isolated) isolated one-frame, \(weak) low-confidence (< 0.5) and \(logos) still corner (logo) scene(s)\n".utf8))
+        "Detection: ignored \(isolated) isolated one-frame, \(weak) low-confidence (< 0.5), \(logos) still corner (logo), \(tiny) tiny (under \(tinyMosaicBlocks) blocks) and \(loneScenes) short lone scene(s)\n".utf8))
     }
     return kept
   }
@@ -4161,7 +4272,10 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     guard !detected.isEmpty else { return [] }
     var outputs = detected.map { $0.frame.pixelBuffer }
     let scenes = Self.droppingFalseDetectionScenes(
-      labelFieldMode ? labelFieldScenes(detected) : trackScenes(detected), detected: detected)
+      labelFieldMode ? labelFieldScenes(detected) : trackScenes(detected), detected: detected,
+      blockSize: ROIRefineMosaicBlock.steadyBlock(history: &roiRefineBlockHistory, measured: nil),
+      precededByScenes: previousBatchHadScenes, dropsLoneScenes: roiRefiner != nil && !labelFieldMode)
+    previousBatchHadScenes = !scenes.isEmpty
     lastRestoredSceneCount = scenes.count
     // CELF scenes come in their compositing order already: each frame's
     // blend weights depend on which scenes are composited after it.
@@ -4171,9 +4285,14 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     for scene in orderedScenes {
       let (
         restored, originalInput, geometries, masks, compositePlans,
-        expertContext
+        expertContext, roiRefineBlock, hasNoMosaicGrid
       ) =
         try await restore(scene, outputSkipPrefix: skipPrefix)
+      if hasNoMosaicGrid {
+        FileHandle.standardError.write(Data(
+          "Detection: ignored a \(scene.frames.count)-frame scene with no mosaic grid\n".utf8))
+        continue
+      }
       let restoredFrameElements =
         3 * restorationSize * restorationSize
       // SwiftVR restores the whole scene temporally. Each 512px (2x) or
@@ -4209,11 +4328,26 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         let refinerViews = roiRefiner.frameSmoothing > 1
           ? Self.smoothedSwiftVRViews(geometries, window: roiRefiner.frameSmoothing)
           : nil
-        let refinerInput = refinerViews.map {
-          Self.reframeForSwiftVR(
-            restored, views: $0, geometries: geometries,
-            sources: scene.frames.map { detected[$0.batchIndex].frame.pixelBuffer })
-        } ?? restored
+        // `directInput` is what the model restores from for the 256px packs and what the refined frames
+        // composite over and match: the original crop for direct demosaic, otherwise BasicVSR++.
+        let directInput = roiRefiner.usesOriginalInput ? originalInput : restored
+        guard let directInput else {
+          throw NativePreviewError.restorer(
+            "ROI Refine direct demosaic original frame is unavailable"
+          )
+        }
+        let sceneSources = scene.frames.map { detected[$0.batchIndex].frame.pixelBuffer }
+        let refinerReframed = refinerViews.map {
+          Self.reframeForSwiftVR(directInput, views: $0, geometries: geometries, sources: sceneSources)
+        } ?? directInput
+        // A structure-guide pack restores from the original mosaic, sampled from the source frame at the canvas
+        // resolution through the same (smoothed) view, and takes the BasicVSR++ crop above as its guide.
+        let refinerInputSide = roiRefiner.usesStructureGuide ? roiRefiner.structureGuideInputSide : restorationSize
+        let refinerInput = roiRefiner.usesStructureGuide
+          ? Self.sourceGridView(
+            sources: sceneSources, geometries: geometries, views: refinerViews, side: refinerInputSide)
+          : refinerReframed
+        let refinerGuide = roiRefiner.usesStructureGuide ? refinerReframed : nil
         let modelMasks = geometries.indices.map {
           Self.modelMask(cropMask: masks[$0], geometry: geometries[$0])
         }
@@ -4224,9 +4358,14 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         let cropWidth = geometries.map(\.cropBox.width).max() ?? 1
         let cropHeight = geometries.map(\.cropBox.height).max() ?? 1
         var refinedViews = try await roiRefiner.refine(
-          restored: refinerInput, masks: refinerMasks, frameCount: scene.frames.count,
+          restored: refinerInput, restoredSide: refinerInputSide, structureGuide: refinerGuide, masks: refinerMasks,
+          frameCount: scene.frames.count,
           aspect: Double(max(cropWidth, 1)) / Double(max(cropHeight, 1)),
-          cropSide: max(cropWidth, cropHeight))
+          cropSide: max(cropWidth, cropHeight),
+          // the scene's first frame in the video, so overlapping clips draw from the same noise
+          noiseOffsetFrames: Int(
+            (Double(detected[scene.frames[0].batchIndex].frame.ptsNanoseconds) / 1_000_000_000
+              * roiRefiner.framesPerSecond).rounded()))
         restorationSeconds += Date().timeIntervalSince(enhancementStart)
         let compositionStart = Date()
         let side = roiRefiner.outputSide(cropSide: max(cropWidth, cropHeight))
@@ -4262,16 +4401,72 @@ private final class NativeFrameProcessor: @unchecked Sendable {
               ... min(frames.count - 1, index + roiRefiner.stabilizationRadius)
             return Self.stabilizeSwiftVRFrame(
               center: index, frames: neighbours.map { (index: $0, pixels: frames[$0]) },
-              restored: restored, side: side)
+              restored: directInput, side: side)
           }
         }
-        // The refined ROI comes out slightly brighter/darker and shifted in colour against its surroundings,
-        // which showed as a step at the paste edge that moved with the detector crop every frame. Like SwiftVR,
-        // it keeps its detail and takes the coarse colour of the BasicVSR++ restoration.
-        if let frames = refined {
+        // The refined ROI comes out slightly brighter/darker and shifted in colour, and its generated colour varies
+        // from frame to frame. Each frame takes its chroma from the BasicVSR++ crop and its luma from the mosaic
+        // (unless switched off).
+        if let frames = refined, roiRefiner.colourMatch {
           refined = nil
-          refined = frames.indices.map {
-            Self.matchSwiftVRColour(frames[$0], restored: restored, center: $0, side: side)
+          // luma follows the mosaic only past its block size, so nothing the mosaic cannot know changes. The radius is
+          // half a block (a window one block wide): a whole block's radius mixed in the shift of the moving hand
+          // two blocks away and shifted the colour of stationary surroundings from frame to frame.
+          let blockCells = roiRefineBlock.map {
+            max(3, Int((Float($0) * Float(restorationSize) / Float(max(cropWidth, cropHeight, 1)) / 2).rounded()))
+          }
+          let boundaryMode = roiRefiner.guideIsMosaic && Self.roiRefineColourMode == "boundary"
+          // global also when BasicVSR++ ran: the per-place match took each place's luma from the mosaic itself, whose
+          // blocks sit still on the screen while the restored picture moves underneath them.
+          let globalMode = Self.roiRefineColourMode == "global"
+          let shifts = frames.indices.map { index -> [[Float]]? in
+            if globalMode {
+              return ROIRefineRestorationColour.globalShift(
+                frames[index], mosaic: directInput, center: index, mask: modelMasks[index],
+                grid: restorationSize, side: side, fade: blockCells.map { 2 * $0 } ?? 8)
+            }
+            if boundaryMode {
+              let geometry = geometries[index]
+              let block = blockCells.map { 2 * $0 } ?? 8
+              return ROIRefineRestorationColour.boundaryShift(
+                frames[index],
+                original: Self.sourceGridView(
+                  sources: [sceneSources[index]], geometries: [geometry], views: nil, side: restorationSize),
+                mask: modelMasks[index],
+                valid: (geometry.padLeft, geometry.padTop, geometry.resizedWidth, geometry.resizedHeight),
+                grid: restorationSize, side: side, ring: block, radius: 2 * block, gap: block / 2)
+            }
+            return ROIRefineRestorationColour.shift(
+              frames[index], restored: directInput, center: index, grid: restorationSize, side: side,
+              lumaReference: blockCells == nil ? nil : Self.sourceGridView(
+                sources: [sceneSources[index]], geometries: [geometries[index]], views: nil, side: restorationSize),
+              lumaReferenceRadius: blockCells ?? ROIRefineRestorationColour.lumaRadius,
+              chromaBlurRadius: roiRefiner.guideIsMosaic ? (blockCells ?? ROIRefineRestorationColour.lumaRadius)
+                : ROIRefineRestorationColour.chromaRadius)
+          }
+          // the mosaic's block means jump from frame to frame: the shift follows their average over about a second
+          var averaged = ROIRefineRestorationColour.temporallyAveraged(
+            shifts, radius: roiRefiner.guideIsMosaic && !globalMode ? Self.roiRefineColourFrames : 0)
+          if globalMode {
+            // one value per frame: average the values over ~1 s, then lay each on its own frame's mask
+            let fade = blockCells.map { 2 * $0 } ?? 8
+            let values = shifts.indices.map { index -> [[Float]]? in
+              guard let field = shifts[index] else { return nil }
+              let reach = ROIRefineRestorationColour.maskReach(modelMasks[index], grid: restorationSize, fade: fade)
+              guard let peak = reach.indices.max(by: { reach[$0] < reach[$1] }), reach[peak] > 0 else { return nil }
+              return field.map { [$0[peak] / reach[peak]] }
+            }
+            let smoothed = ROIRefineRestorationColour.temporallyAveraged(values, radius: Self.roiRefineColourFrames)
+            averaged = shifts.indices.map { index in
+              guard let value = smoothed[index] else { return nil }
+              let reach = ROIRefineRestorationColour.maskReach(modelMasks[index], grid: restorationSize, fade: fade)
+              return value.map { channel in reach.map { $0 * channel[0] } }
+            }
+          }
+          refined = frames.indices.map { index in
+            averaged[index].map {
+              ROIRefineRestorationColour.apply($0, to: frames[index], grid: restorationSize, side: side)
+            } ?? frames[index]
           }
         }
         // The generated detail varies a little from frame to frame. Like ROI Distill, the Apple temporal noise
@@ -4301,7 +4496,9 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         }
         for index in scene.frames.indices {
           let offset = index * restoredFrameElements
-          let base = Array(restored[offset..<(offset + restoredFrameElements)])
+          let restoredBase = Array(restored[offset..<(offset + restoredFrameElements)])
+          let directBase = Array(directInput[offset..<(offset + restoredFrameElements)])
+          let base = roiRefiner.usesOriginalInput ? directBase : restoredBase
           let enhancedFrame = refined.map { pixels in
             NativeEnhancerFrame(
               output: NativeEnhancerOutput(
@@ -4313,7 +4510,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
               lowResolution: base,
               strength: roiRefiner.strength,
               directReplacement: true,
-              featherFraction: 0.10  // wider than the 0.04 default: hides what remains of the edge step
+              featherFraction: 0.10,  // wider than the 0.04 default: hides what remains of the edge step
+              coversCompositeBlend: Self.roiRefineCoversCompositeBlend
             )
           }
           let frameIndex = scene.frames[index].batchIndex
@@ -4732,39 +4930,48 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     for index in detections.indices.sorted(by: {
       detections[$0].area > detections[$1].area
     }) {
+      // A much larger box around it is a merge, not a duplicate: the small
+      // detection stays, so its mosaic keeps its own scale.
       let others = detections.indices
-        .filter { $0 != index && kept[$0] }
-        .map { box(detections[$0]) }
-      let detection = detections[index]
-      guard !others.isEmpty, detection.maskWidth > 0, detection.maskHeight > 0,
-        detection.detectorMask.count == detection.maskWidth * detection.maskHeight
-      else { continue }
-      let axes = maskSamplingAxes(for: detection)
-      var mosaic = 0
-      var covered = 0
-      let step = 4
-      for y in stride(
-        from: max(0, detection.top), through: min(sourceHeight - 1, detection.bottom),
-        by: step)
-      {
-        let row = axes.y.lower[y] * detection.maskWidth
-        for x in stride(
-          from: max(0, detection.left), through: min(sourceWidth - 1, detection.right),
-          by: step)
-        where detection.detectorMask[row + axes.x.lower[x]] > detection.maskThreshold {
-          mosaic += 1
-          if others.contains(where: {
-            x >= $0.left && x <= $0.right && y >= $0.top && y <= $0.bottom
-          }) {
-            covered += 1
-          }
+        .filter {
+          $0 != index && kept[$0]
+            && Float(detections[$0].area) <= 1.5 * Float(detections[index].area)
         }
-      }
-      if mosaic > 0, Float(covered) >= 0.85 * Float(mosaic) {
+        .map { box(detections[$0]) }
+      if isCovered(detections[index], by: others) {
         kept[index] = false
       }
     }
     return detections.indices.filter { kept[$0] }.map { detections[$0] }
+  }
+
+  /// Whether a detection's mosaic lies mostly (85%) inside the given boxes.
+  private func isCovered(_ detection: Detection, by others: [IntBox]) -> Bool {
+    guard !others.isEmpty, detection.maskWidth > 0, detection.maskHeight > 0,
+      detection.detectorMask.count == detection.maskWidth * detection.maskHeight
+    else { return false }
+    let axes = maskSamplingAxes(for: detection)
+    var mosaic = 0
+    var covered = 0
+    let step = 4
+    for y in stride(
+      from: max(0, detection.top), through: min(sourceHeight - 1, detection.bottom),
+      by: step)
+    {
+      let row = axes.y.lower[y] * detection.maskWidth
+      for x in stride(
+        from: max(0, detection.left), through: min(sourceWidth - 1, detection.right),
+        by: step)
+      where detection.detectorMask[row + axes.x.lower[x]] > detection.maskThreshold {
+        mosaic += 1
+        if others.contains(where: {
+          x >= $0.left && x <= $0.right && y >= $0.top && y <= $0.bottom
+        }) {
+          covered += 1
+        }
+      }
+    }
+    return mosaic > 0 && Float(covered) >= 0.85 * Float(mosaic)
   }
 
   /// Sampled share of a box that the detection's mask marks as mosaic.
@@ -4895,25 +5102,53 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         for host in tracks.indices where host != split && !tracks[host].isEmpty {
           for step in [1, -1] {
             let edge = step > 0 ? tracks[split].keys.max()! : tracks[split].keys.min()!
-            let next = edge + step
-            guard next >= 0, next < detected.count, tracks[split][next] == nil,
-              let splitFrame = tracks[split][edge],
-              let hostBefore = tracks[host][edge],
+            guard let splitFrame = tracks[split][edge] else { continue }
+            // The merged box takes over right away from a neighbouring track,
+            // or, being too large for the small track to take, comes in as a
+            // track of its own within the empty-detection lookahead.
+            guard
+              let next = stride(
+                from: edge + step, through: edge + step * (detectionEmptyLookahead + 1),
+                by: step
+              ).first(where: {
+                $0 >= 0 && $0 < detected.count && tracks[host][$0] != nil
+              }),
               let hostMerged = tracks[host][next],
-              hostBefore.detections[0].maskClip == nil,
               hostMerged.detections[0].maskClip == nil,
-              inside(splitFrame.box, hostMerged.box) >= 0.7,
-              area(hostMerged.box) >= 1.2 * area(hostBefore.box)
+              inside(splitFrame.box, hostMerged.box) >= 0.7
             else { continue }
+            let hostBefore = tracks[host][edge]
+            if let hostBefore {
+              guard next == edge + step, hostBefore.detections[0].maskClip == nil,
+                area(hostMerged.box) >= 1.2 * area(hostBefore.box)
+              else { continue }
+            } else {
+              guard area(hostMerged.box) >= 1.5 * area(splitFrame.box) else { continue }
+            }
             let splitMosaic = mosaicFraction(
               splitFrame.detections[0], within: splitFrame.box)
             let splitPosition = relative(splitFrame.box, in: hostMerged.box)
-            let hostPosition = relative(hostBefore.box, in: hostMerged.box)
+            let hostPosition = hostBefore.map { relative($0.box, in: hostMerged.box) }
+              ?? [0, 0, 1, 1]
             // The host has let go of the other mosaic once its box is back
             // near the size it had on its own.
-            let hostArea = area(hostBefore.box)
+            let hostArea = hostBefore.map { area($0.box) }
+              ?? max(1, area(hostMerged.box) - area(splitFrame.box))
             var index = next
             var extended = 0
+            // Frames the mosaic went undetected before the merged box took
+            // over keep its last detection.
+            for gap in stride(from: edge + step, to: next, by: step) {
+              let item = detected[gap]
+              tracks[split][gap] = NativeSceneFrame(
+                batchIndex: gap,
+                source: item.frame.pixelBuffer,
+                ptsNanoseconds: item.frame.ptsNanoseconds,
+                box: splitFrame.box,
+                detections: splitFrame.detections
+              )
+              extended += 1
+            }
             while index >= 0, index < detected.count,
               tracks[split][index] == nil,
               let merged = tracks[host][index],
@@ -4936,8 +5171,10 @@ private final class NativeFrameProcessor: @unchecked Sendable {
               // continues this one.
               if let rejoin = tracks.indices.first(where: {
                 $0 != split && $0 != host
-                  && tracks[$0][index].map { $0.box.intersectionOverUnion(splitBox) >= 0.3 }
-                    ?? false
+                  && tracks[$0][index].map {
+                    $0.box.intersectionOverUnion(splitBox) >= 0.3
+                      && $0.box.keepsRestorationScale(splitBox)
+                  } ?? false
               }) {
                 for (frameIndex, frame) in tracks[rejoin] where tracks[split][frameIndex] == nil {
                   tracks[split][frameIndex] = frame
@@ -4965,6 +5202,7 @@ private final class NativeFrameProcessor: @unchecked Sendable {
                 $0 != split && $0 != host && tracks[$0][index - step] == nil
                   && tracks[$0][index].map {
                     $0.box.intersectionOverUnion(last.box) >= 0.3
+                      && $0.box.keepsRestorationScale(last.box)
                   } ?? false
               })
             {
@@ -4996,7 +5234,9 @@ private final class NativeFrameProcessor: @unchecked Sendable {
             guard index != first, let start = tracks[index].keys.min(),
               start > end + 1, start - end <= detectionEmptyLookahead + 1
             else { return false }
-            return tracks[index][start]!.box.intersectionOverUnion(ending.box) >= 0.3
+            let box = tracks[index][start]!.box
+            return box.intersectionOverUnion(ending.box) >= 0.3
+              && box.keepsRestorationScale(ending.box)
           })
         else { continue }
         let start = tracks[second].keys.min()!
@@ -5018,6 +5258,30 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         tracks[second] = [:]
         linked = true
         break
+      }
+    }
+    // Tracks now hold each mosaic on every frame, so a merged box that came
+    // in as a track of its own can be covered by them where the single
+    // detections alone were not; those frames are dropped by the same rule.
+    for frameIndex in 0..<detected.count {
+      let present = tracks.indices
+        .filter { tracks[$0][frameIndex] != nil }
+        .sorted { area(tracks[$0][frameIndex]!.box) > area(tracks[$1][frameIndex]!.box) }
+      guard present.count > 1 else { continue }
+      var kept = Set(present)
+      for index in present {
+        let frame = tracks[index][frameIndex]!
+        guard frame.detections[0].maskClip == nil else { continue }
+        let others = kept
+          .filter {
+            $0 != index
+              && area(tracks[$0][frameIndex]!.box) <= 1.5 * area(frame.box)
+          }
+          .map { tracks[$0][frameIndex]!.box }
+        if isCovered(frame.detections[0], by: others) {
+          kept.remove(index)
+          tracks[index][frameIndex] = nil
+        }
       }
     }
     return tracks.filter { !$0.isEmpty }.map { track in
@@ -5079,7 +5343,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
             let lastFrame = scenes[index].lastFrameIndex,
             lastFrame < frameIndex,
             frameIndex - lastFrame <= detectionEmptyLookahead + 1,
-            lastBox.overlaps(box)
+            lastBox.overlaps(box),
+            lastBox.keepsRestorationScale(box)
           else {
             continue
           }
@@ -5149,12 +5414,91 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     return splittingMergedTracks(filledScenes, detected: detected)
   }
 
+  /// Blocks of the mosaic this far beyond the detection mask (MIOH_ROI_REFINE_MASK_BLOCKS; 0 turns the growth off).
+  private static let roiRefineMaskGrowthBlocks: Float = {
+    let value = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_MASK_BLOCKS"].flatMap(Float.init) ?? 2
+    return max(0, min(4, value))
+  }()
+
+  /// What the mosaic-only colour match follows (MIOH_ROI_REFINE_COLOUR_MODE): "global" (default) one offset per frame,
+  /// the mean over the mask against the mosaic's; "boundary" the real picture on a ring just outside the mask (tinted
+  /// squares inside large masks); "mosaic" the mosaic's block means cell by cell (made the restored area sway).
+  private static let roiRefineColourMode: String = {
+    let value = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_COLOUR_MODE"] ?? "global"
+    return ["mosaic", "boundary", "global"].contains(value) ? value : "global"
+  }()
+
+  /// Frames on each side whose colour shift a frame's mosaic colour match averages (MIOH_ROI_REFINE_COLOUR_FRAMES; 0
+  /// matches each frame alone, which carried the mosaic's frame-to-frame block jumps into the picture).
+  private static let roiRefineColourFrames: Int = {
+    let value = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_COLOUR_FRAMES"].flatMap(Int.init)
+      ?? (roiRefineColourMode == "boundary" ? 0 : 15)   // global: one value per frame, averaged over ~1 s
+    return max(0, min(60, value))
+  }()
+
+  /// Frames on each side that vote on a ROI Refine mask pixel (MIOH_ROI_REFINE_MASK_STABILITY; off by default).
+  private static let roiRefineMaskStabilityRadius: Int = {
+    let value = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_MASK_STABILITY"].flatMap(Int.init) ?? 0
+    return max(0, min(8, value))
+  }()
+
+  /// Grows a ROI Refine scene's masks by the mosaic's block size, measured on a few of its frames. The masks are what
+  /// the refine server's reference and drawn tokens and the paste all follow, so the outer blocks leave all three. A
+  /// scene without a clear grid uses the block size of the scenes before it; with none yet it keeps its masks and the
+  /// composite's fixed margin. Returns the block size the masks grew by, and whether a short scene showed no grid.
+  private var previousBatchHadScenes = false
+  /// Recent scenes' block sizes: one mosaic keeps its block size, while a single measurement can be far off.
+  private var roiRefineBlockHistory: [Int] = []
+
+  private func growROIRefineMasksByMosaicBlock(
+    _ masks: inout [[Float]], scene: NativeScene, cropBoxes: [IntBox]
+  ) -> (block: Int?, hasNoGrid: Bool)? {
+    guard roiRefiner != nil, labelFieldMode || Self.roiRefineMaskGrowthBlocks > 0, !masks.isEmpty else { return nil }
+    let every = max(1, masks.count / 8)
+    let blocks: [Int?] = stride(from: 0, to: masks.count, by: every).map { index in
+      let box = cropBoxes[index]
+      let luma = labelFieldLuma(
+        scene.frames[index].source,
+        LabelFieldBox(left: box.left, top: box.top, right: box.right, bottom: box.bottom))
+      return ROIRefineMosaicBlock.blockSize(
+        luma: luma.map { Float($0) }, mask: masks[index], width: box.width, height: box.height)
+    }
+    let measured = ROIRefineMosaicBlock.sceneBlock(blocks)
+    let isShort = masks.count < ROIRefineMosaicBlock.shortSceneFrames
+    // CELF owner maps are not grown, and its scenes are not dropped here, but the colour match still needs the block
+    // size: without it the shift was blurred over 32 grid cells and the moving hand's shift changed the shade of the
+    // stationary surroundings from frame to frame.
+    if labelFieldMode {
+      let block = ROIRefineMosaicBlock.steadyBlock(history: &roiRefineBlockHistory, measured: isShort ? nil : measured)
+        ?? measured
+      FileHandle.standardError.write(Data(
+        "ROI Refine: mosaic block \(block.map(String.init) ?? "none") px (measured \(measured.map(String.init) ?? "none")); CELF masks kept for a \(masks.count)-frame scene\n".utf8))
+      return (block, false)
+    }
+    // a short scene may be a false detection: it neither teaches the block size nor gets restored without a grid
+    let steady = ROIRefineMosaicBlock.steadyBlock(history: &roiRefineBlockHistory, measured: isShort ? nil : measured)
+    if isShort, measured == nil { return (nil, true) }
+    guard let block = steady ?? measured else {
+      FileHandle.standardError.write(Data(
+        "ROI Refine: no mosaic block size measured for a \(masks.count)-frame scene; masks kept\n".utf8))
+      return (nil, false)
+    }
+    let radius = Int((Float(block) * Self.roiRefineMaskGrowthBlocks).rounded())
+    for index in masks.indices {
+      masks[index] = ROIRefineMosaicBlock.grown(
+        masks[index], width: cropBoxes[index].width, height: cropBoxes[index].height, radius: radius)
+    }
+    FileHandle.standardError.write(Data(
+      "ROI Refine: mosaic block \(block) px (measured \(measured.map(String.init) ?? "none")); masks grown \(radius) px for a \(masks.count)-frame scene\n".utf8))
+    return (block, false)
+  }
+
   private func restore(
     _ scene: NativeScene,
     outputSkipPrefix: Int
   ) async throws -> (
     [Float16], [Float16]?, [NativeClipGeometry], [[Float]],
-    [NativeCompositePlan], NativeExpertROIContext?
+    [NativeCompositePlan], NativeExpertROIContext?, Int?, Bool
   ) {
     let preparationStart = Date()
     let width = CVPixelBufferGetWidth(scene.frames[0].source)
@@ -5250,7 +5594,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         throw preparationError
       }
     }
-    let needsOriginalInput = roiEnhancer != nil || effects.isEnabled
+    let exposesOriginalInput = roiEnhancer != nil || roiRefiner?.usesOriginalInput == true
+    let needsOriginalInput = exposesOriginalInput || effects.isEnabled
       || roiExpertMode
     let modelInput: [Float16]?
     let restorationBase: [Float16]
@@ -5365,6 +5710,16 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       hardMasks.append(mask)
       frameMasks[index] = nil
     }
+    let roiRefineBlock = growROIRefineMasksByMosaicBlock(&hardMasks, scene: scene, cropBoxes: cropBoxes)
+    if roiRefiner != nil, !labelFieldMode {
+      hardMasks = ROIRefineMaskStabilizer.stabilized(
+        hardMasks,
+        crops: cropBoxes.map { .init(left: $0.left, top: $0.top, width: $0.width, height: $0.height) },
+        radius: Self.roiRefineMaskStabilityRadius)
+    }
+    // the masks reach 2 blocks past the detection and the mosaic up to one block, so a whole block is free to fade in.
+    // Half a block left the redraw's small shade difference as a visible staircase along the mask's block-shaped edge.
+    let insideFade = roiRefineBlock?.block.map { max(3, $0) }
     var compositeAxisCache:
       [NativeClipGeometry: (x: NativeSamplingAxis, y: NativeSamplingAxis)] = [:]
     var compositePlans: [NativeCompositePlan] = []
@@ -5392,6 +5747,14 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         let previousBlendMask
       {
         blendMask = previousBlendMask
+      } else if restoreMaskOnly, let insideFade {
+        blendMask = ROIRefineMaskStabilizer.insideBlend(
+          hardMasks[index], width: geometry.cropBox.width, height: geometry.cropBox.height, fade: insideFade,
+          fadesLeft: geometry.cropBox.left > 0, fadesTop: geometry.cropBox.top > 0,
+          fadesRight: geometry.cropBox.right < width - 1, fadesBottom: geometry.cropBox.bottom < height - 1)
+        previousGeometry = geometry
+        previousHardMask = hardMasks[index]
+        previousBlendMask = blendMask
       } else {
         blendMask = restoreMaskOnly
           ? Self.createMaskOnlyBlend(
@@ -5399,7 +5762,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
             cropBox: geometry.cropBox,
             frameWidth: width,
             frameHeight: height,
-            feather: blendFeather
+            feather: blendFeather,
+            marginFraction: roiRefiner != nil && roiRefineBlock?.block == nil ? Self.roiRefineCompositeMarginFraction : 0.015
           )
           : Self.createBlendMask(
             hardMasks[index],
@@ -5435,11 +5799,13 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     }
     return (
       restored,
-      roiEnhancer == nil ? nil : modelInput,
+      exposesOriginalInput ? modelInput : nil,
       geometries,
       hardMasks,
       compositePlans,
-      expertContext
+      expertContext,
+      roiRefineBlock?.block,
+      roiRefineBlock?.hasNoGrid ?? false
     )
   }
 
@@ -6915,7 +7281,7 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         }
         let enhancerAmount = validEnhancer == nil
           ? 0
-          : enhancerBlendMask[cropY * cropWidth + cropX]
+          : validEnhancer!.coversCompositeBlend ? 1 : enhancerBlendMask[cropY * cropWidth + cropX]
         @inline(__always)
         func outputValue(_ channel: Int) -> Float {
           let channelOffset = channel * plane
@@ -7112,6 +7478,76 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     }
     return ROIEnhancerFrameSmoothing.views(
       placements: placements, window: window, frameIndices: frameIndices)
+  }
+
+  /// Planar RGB `side`px crops sampled straight from the source frames, each showing what that frame's 256px
+  /// restoration grid shows (its smoothed view when `views` is given; grid = scale * frame + offset), so the
+  /// crop keeps the source's own resolution instead of the 256 grid's. Unlike the grid there is no mirrored
+  /// padding: outside the crop box the frame itself is sampled, clamped at its edges. Each output pixel averages
+  /// up to 3x3 bilinear taps over its footprint, so a crop larger than `side` is reduced without aliasing.
+  private static func sourceGridView(
+    sources: [CVPixelBuffer], geometries: [NativeClipGeometry], views: [SwiftVRView]?, side: Int
+  ) -> [Float16] {
+    let plane = side * side
+    var output = [Float16](repeating: 0, count: sources.count * 3 * plane)
+    let gridPerPixel = Float(restorationSize) / Float(side)
+    for (frame, source) in sources.enumerated() {
+      let geometry = geometries[frame]
+      let scaleX: Float, offsetX: Float, scaleY: Float, offsetY: Float
+      if let view = views?[frame] {
+        (scaleX, offsetX, scaleY, offsetY) = (view.smoothScaleX, view.smoothOffsetX, view.smoothScaleY, view.smoothOffsetY)
+      } else {   // as smoothedSwiftVRViews' placements
+        scaleX = Float(geometry.resizedWidth) / Float(geometry.cropBox.width)
+        scaleY = Float(geometry.resizedHeight) / Float(geometry.cropBox.height)
+        offsetX = Float(geometry.padLeft) - 0.5 - (Float(geometry.cropBox.left) - 0.5) * scaleX
+        offsetY = Float(geometry.padTop) - 0.5 - (Float(geometry.cropBox.top) - 0.5) * scaleY
+      }
+      // output pixel centre -> grid position -> frame position; footprint in frame pixels per output pixel
+      let frameXs = (0..<side).map { ((Float($0) + 0.5) * gridPerPixel - 0.5 - offsetX) / scaleX }
+      let frameYs = (0..<side).map { ((Float($0) + 0.5) * gridPerPixel - 0.5 - offsetY) / scaleY }
+      let footprintX = gridPerPixel / scaleX, footprintY = gridPerPixel / scaleY
+      let tapsX = min(3, max(1, Int(footprintX.rounded(.up)))), tapsY = min(3, max(1, Int(footprintY.rounded(.up))))
+      CVPixelBufferLockBaseAddress(source, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+      let width = CVPixelBufferGetWidth(source)
+      let height = CVPixelBufferGetHeight(source)
+      let row = CVPixelBufferGetBytesPerRow(source)
+      let pixels = CVPixelBufferGetBaseAddress(source)!.assumingMemoryBound(to: UInt8.self)
+      let base = frame * 3 * plane
+      output.withUnsafeMutableBufferPointer { target in
+        DispatchQueue.concurrentPerform(iterations: side) { y in
+          for x in 0..<side {
+            var sum: (Float, Float, Float) = (0, 0, 0)
+            for ty in 0..<tapsY {
+              let fy = max(0, min(Float(height - 1),
+                frameYs[y] + (Float(ty) + 0.5) / Float(tapsY) * footprintY - footprintY / 2))
+              let y0 = Int(fy), y1 = min(height - 1, y0 + 1), wy = fy - Float(y0)
+              for tx in 0..<tapsX {
+                let fx = max(0, min(Float(width - 1),
+                  frameXs[x] + (Float(tx) + 0.5) / Float(tapsX) * footprintX - footprintX / 2))
+                let x0 = Int(fx), x1 = min(width - 1, x0 + 1), wx = fx - Float(x0)
+                @inline(__always)
+                func sample(_ byte: Int) -> Float {
+                  let top = Float(pixels[y0 * row + x0 * 4 + byte]) * (1 - wx)
+                    + Float(pixels[y0 * row + x1 * 4 + byte]) * wx
+                  let bottom = Float(pixels[y1 * row + x0 * 4 + byte]) * (1 - wx)
+                    + Float(pixels[y1 * row + x1 * 4 + byte]) * wx
+                  return top * (1 - wy) + bottom * wy
+                }
+                // BGRA: red is byte 2, blue byte 0.
+                sum = (sum.0 + sample(2), sum.1 + sample(1), sum.2 + sample(0))
+              }
+            }
+            let scale = 1 / (255 * Float(tapsX * tapsY))
+            let index = base + y * side + x
+            target[index] = Float16(sum.0 * scale)
+            target[plane + index] = Float16(sum.1 * scale)
+            target[2 * plane + index] = Float16(sum.2 * scale)
+          }
+        }
+      }
+    }
+    return output
   }
 
   /// Resamples each 256px restoration grid into its smoothed view. Outside
@@ -7424,12 +7860,27 @@ private final class NativeFrameProcessor: @unchecked Sendable {
   /// a smoothstep over the feather width (5% of the short side times
   /// `feather`, as before). Crop sides inside the frame fade over the same
   /// width; sides on the frame border do not.
+  /// How far past the hard mask an ROI Refine scene's mask-only composite keeps full weight, as a fraction of the
+  /// crop's short side (other scenes keep 0.015). Real detections sit inside the mosaic by up to a block, and a
+  /// block is roughly 1/15 to 1/20 of the mosaic, so 0.065 keeps the outer blocks that LTX redrew (the server grows
+  /// its drawn region by 64 canvas px); MIOH_COMPOSITE_MASK_MARGIN overrides it.
+  private static let roiRefineCompositeMarginFraction: Float = {
+    let value = ProcessInfo.processInfo.environment["MIOH_COMPOSITE_MASK_MARGIN"].flatMap(Float.init) ?? 0.065
+    return max(0, min(0.25, value))
+  }()
+
+  /// The ROI Refine output covers the whole composite blend (see coversCompositeBlend); MIOH_ROI_REFINE_OUTWARD=0
+  /// restores the inward fade, which let BasicVSR++ show through, mosaic left in it included, along the mask edge.
+  private static let roiRefineCoversCompositeBlend =
+    ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_OUTWARD"] != "0"
+
   private static func createMaskOnlyBlend(
     _ mask: [Float],
     cropBox: IntBox,
     frameWidth: Int,
     frameHeight: Int,
-    feather: Float
+    feather: Float,
+    marginFraction: Float = 0.015
   ) -> [Float] {
     let width = cropBox.width
     let height = cropBox.height
@@ -7437,7 +7888,7 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       return [Float](repeating: 0, count: max(0, width * height))
     }
     let shortSide = Float(min(width, height))
-    let margin = max(6, shortSide * 0.015)
+    let margin = max(6, shortSide * marginFraction)
     let fade = feather > 0 ? max(3, shortSide * 0.05 * feather) : 0
     let reach = margin + fade + 2
     // Two-pass chamfer distance (1, 1.414) from the mask, capped at `reach`.
@@ -7906,7 +8357,8 @@ private enum NativeExportSupport {
     workingDirectory: URL,
     fastStart: Bool,
     sourceStartNanoseconds: Int64? = nil,
-    sourceEndNanoseconds: Int64? = nil
+    sourceEndNanoseconds: Int64? = nil,
+    useVideoTrackDuration: Bool = false
   ) throws {
     guard !segments.isEmpty else {
       throw NativePreviewError.export("書き出された映像セグメントがありません")
@@ -7919,9 +8371,16 @@ private enum NativeExportSupport {
       "concat-\(UUID().uuidString).txt"
     )
     defer { try? FileManager.default.removeItem(at: manifest) }
-    let contents = segments.sorted { $0.sequence < $1.sequence }.map {
-      let escaped = $0.path.replacingOccurrences(of: "'", with: "'\\''")
-      return "file '\(escaped)'"
+    let contents = try segments.sorted { $0.sequence < $1.sequence }.map { segment in
+      let escaped = segment.path.replacingOccurrences(of: "'", with: "'\\''")
+      let file = "file '\(escaped)'"
+      guard useVideoTrackDuration else { return file }
+      // The MP4 container rounds duration to milliseconds. Concat uses this value as the
+      // start of the next file, accumulating an offset across hundreds of short scenes.
+      guard let duration = try streamDuration(URL(fileURLWithPath: segment.path), selector: "v:0",
+        ffmpeg: ffmpeg, workingDirectory: workingDirectory), duration.isFinite, duration > 0
+      else { throw NativePreviewError.export("シーンの映像の長さを取得できません") }
+      return file + "\nduration " + String(duration)
     }.joined(separator: "\n") + "\n"
     try Data(contents.utf8).write(to: manifest, options: .atomic)
 
@@ -8141,8 +8600,26 @@ private enum NativeExportSupport {
 @main
 private struct NativePreviewPipeline {
   static func main() async {
+    // Own a process group before launching FFmpeg, BasicVSR++ or the resident
+    // LTX server.  The GUI can then stop the complete native export tree;
+    // signalling only this launcher used to orphan `ltx-video` with its large
+    // Core AI / MLX allocation still resident.
+    _ = setpgid(0, 0)
     var generation = 0
     do {
+      let args = CommandLine.arguments
+      if args.count == 9, args[1] == "--join-scenes" {
+        let timeline = URL(fileURLWithPath: args[2])
+        let paths = try JSONDecoder().decode([String].self, from: Data(contentsOf: timeline))
+        let segments = paths.enumerated().map {
+          SegmentEvent(sequence: $0.offset, startNs: 0, endNs: 0, path: $0.element, codec: "")
+        }
+        try NativeExportSupport.finishExport(segments: segments, source: URL(fileURLWithPath: args[3]),
+          output: URL(fileURLWithPath: args[4]), ffmpeg: URL(fileURLWithPath: args[5]),
+          workingDirectory: timeline.deletingLastPathComponent(), fastStart: args[6] == "1",
+          sourceStartNanoseconds: Int64(args[7]), sourceEndNanoseconds: Int64(args[8]), useVideoTrackDuration: true)
+        return
+      }
       guard CommandLine.arguments.count == 2 else {
         throw NativePreviewError.invalidArguments
       }
@@ -8177,12 +8654,14 @@ private struct NativePreviewPipeline {
     diagnostics?.start()
     defer { diagnostics?.stop() }
     let setupToken = diagnostics?.begin("setup")
+    let batchLimit = config.restorationRunner == passthroughRestorationRunnerName
+      ? maximumPassthroughTemporalBatchFrames : maximumTemporalBatchFrames
     guard config.temporalBatchFrames > 0,
-      config.temporalBatchFrames <= maximumTemporalBatchFrames,
+      config.temporalBatchFrames <= batchLimit,
       config.ringCapacity >= config.temporalBatchFrames
     else {
       throw NativePreviewError.invalidConfiguration(
-        "temporal batch must be 1...\(maximumTemporalBatchFrames) frames and fit in the ring"
+        "temporal batch must be 1...\(batchLimit) frames and fit in the ring"
       )
     }
     if config.isWorker {
@@ -8277,7 +8756,20 @@ private struct NativePreviewPipeline {
       max(config.startNanoseconds, $0 - 500_000_000)
     } ?? config.startNanoseconds
 
-    let ring = PixelBufferRing(capacity: config.ringCapacity, diagnostics: diagnostics)
+    // ROI Refine takes minutes per batch, so a decode ring sized for the clip only parks ~8 MB frames that push
+    // the refine pack's DiT weights out of RAM (the GPU then idles on page-ins). The batch being detected and the
+    // one being processed hold their own frames; the ring only has to cover decoder jitter.
+    // MIOH_ROI_REFINE_RING overrides the 32-frame ring.
+    let usesROIRefine = (config.roiEnhancerStrength ?? 0) > 0
+      && config.roiEnhancerModel.map { ROIRefinePack.isRoot(URL(fileURLWithPath: $0)) } == true
+    let roiMemoryFirst = ROIRefineMemoryPolicy.isEnabled(
+      isROIRefine: usesROIRefine, environment: ProcessInfo.processInfo.environment, preference: config.roiRefineMemoryFirst)
+    let roiRefineRingCapacity = max(
+      1, config.roiRefineRingCapacity ?? (roiMemoryFirst ? 8 : (ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_RING"].flatMap(Int.init) ?? 32)))
+    let ring = PixelBufferRing(
+      capacity: usesROIRefine
+        ? min(config.ringCapacity, roiRefineRingCapacity) : config.ringCapacity,
+      diagnostics: diagnostics)
     let decoder = try await ContinuousVideoDecoder(
       input: preparedInput.url,
       expectedRemoteByteCount: config.inputByteCount,
@@ -8390,12 +8882,17 @@ private struct NativePreviewPipeline {
     let writerSegmentSeconds = config.isExport
       ? min(maximumInternalExportSegmentSeconds, requestedSegmentSeconds)
       : requestedSegmentSeconds
-    let detector: any NativeDetecting
-    if config.detectionBackend == "celfnet" {
+    let detector: (any NativeDetecting)?
+    if config.sceneFrames != nil, config.detectionBackend == "original" {
+      detector = nil
+    } else if config.detectionBackend == "celfnet" {
       detector = try await CelfNetCoreMLDetector(
         modelURL: URL(fileURLWithPath: config.detectionModel)
       )
     } else if config.detectionBackend == "rfdetr" {
+#if MIOH_PORTABLE_COREAI
+      throw NativePreviewError.invalidConfiguration("Unsupported detection backend")
+#else
       detector = try await RFDETRDetector(
         modelURL: URL(fileURLWithPath: config.detectionModel),
         resolution: config.detectionInputSize ?? 576,
@@ -8404,6 +8901,7 @@ private struct NativePreviewPipeline {
         maxDetections: config.detectionMaxDet ?? 16,
         computeUnits: config.detectionComputeUnits
       )
+#endif
     } else {
       detector = try await CoreAIDetector(
         modelURL: URL(fileURLWithPath: config.detectionModel),
@@ -8465,20 +8963,45 @@ private struct NativePreviewPipeline {
         stabilizationRadius: config.swiftVRStabilizationRadius ?? 1,
         frameSmoothing: config.swiftVRFrameSmoothing ?? 0,
         framesPerSecond: Double(outputFPSNumerator) / Double(outputFPSDenominator),
+        guideIsMosaic: config.restorationRunner == passthroughRestorationRunnerName,
         distillModel: config.roiRefineDistillModel.map { URL(fileURLWithPath: $0) },
         distillMinimumCrop: config.roiRefineDistillMinimumCrop ?? 512,
+        distillStrength: config.roiRefineDistillStrength ?? 1,
         maximumWindowSide: config.roiRefineMaximumWindowSide ?? 512,
         conditionFrames: config.roiRefineConditionFrames ?? 9,
-        steps: config.roiRefineSteps ?? 2
+        steps: config.roiRefineSteps ?? 2,
+        colourMatch: config.roiRefineColourMatch ?? true,
+        outputCorrections: config.roiRefineOutputCorrections,
+        temporalNoiseCorrelation: config.roiRefineTemporalNoiseCorrelation ?? 0,
+        seed: UInt64(max(0, config.roiRefineSeed ?? 42)),
+        memoryFirst: config.roiRefineMemoryFirst,
+        mlxCacheMiB: config.roiRefineMLXCacheMiB,
+        alignedVAE: config.roiRefineAlignedVAE ?? true,
+        pruneTokens: config.roiRefinePruneTokens ?? true,
+        tensorOpsTile: config.roiRefineTensorOpsTile ?? "auto",
+        preserveRestoration: config.roiRefinePreserveRestoration ?? true,
+        maximumNoiseSigma: config.roiRefineMaximumNoiseSigma ?? 0.5,
+        windowFrames: config.roiRefineWindowFrames ?? 33,
+        windowHop: config.roiRefineWindowHop ?? 0,
+        guidance: (config.roiRefineCFGScale ?? 1, config.roiRefineSTGScale ?? 0, config.roiRefineGuidanceRescale ?? 0)
       )
     } else {
       roiRefiner = nil
     }
     defer { roiRefiner?.close() }
     // SwiftVR keeps the configured lanes: they take turns running it.
-    let nativeParallelWorkers = config.isExport && !config.isWorker
+    let requestedNativeParallelWorkers = config.isExport && !config.isWorker
       ? min(max(config.nativeParallelWorkers ?? 1, 1), 10)
       : 1
+    // Every extra lane loads another BasicVSR runner and retains an entire
+    // output batch while waiting for the same serial ROI server. Bound those
+    // duplicates before reducing any model resolution or temporal context.
+    let nativeParallelWorkers = ROIRefineMemoryPolicy.workers(
+      requested: requestedNativeParallelWorkers, memoryFirst: roiMemoryFirst)
+    if roiMemoryFirst {
+      FileHandle.standardError.write(Data(
+        "ROI Refine: memory priority enabled; native lanes 1 (requested \(requestedNativeParallelWorkers)), decode ring up to \(roiRefineRingCapacity) frames; model/canvas/steps unchanged\n".utf8))
+    }
     let restoreEffects = NativeRestoreEffects(
       sharpen: max(0, min(5, config.sharpenStrength ?? 0)),
       detail: max(0, min(1, config.detailBoost ?? 0)),
@@ -8498,7 +9021,9 @@ private struct NativePreviewPipeline {
     processors.reserveCapacity(nativeParallelWorkers)
     for _ in 0..<nativeParallelWorkers {
       let restorer: any NativeRestoring
-      if let fixedFrames = config.restorationFrameCount {
+      if config.restorationRunner == passthroughRestorationRunnerName {
+        restorer = PassthroughRestorer()
+      } else if let fixedFrames = config.restorationFrameCount {
         restorer = try FixedRestorerBridge(
           runner: URL(fileURLWithPath: config.restorationRunner),
           model: URL(fileURLWithPath: config.restorationModels),
@@ -8644,7 +9169,7 @@ private struct NativePreviewPipeline {
         (config.preFPSConversion ?? false)
         ? nil
         : targetRate.map {
-          PTSFrameRateGate(numerator: $0.numerator, denominator: $0.denominator)
+          PTSFrameRateGate(numerator: $0.numerator, denominator: $0.denominator, previousPTS: config.scenePreviousPTS)
         }
       // Bounded by one processed clip plus its deferred crossfade tail. Keep
       // CELF's gap-filled state until this exact frame reaches output, rather
@@ -8972,7 +9497,7 @@ private struct NativePreviewPipeline {
               ? targetRate.map {
                 PTSFrameRateGate(
                   numerator: $0.numerator,
-                  denominator: $0.denominator
+                  denominator: $0.denominator, previousPTS: config.scenePreviousPTS
                 )
               }
               : nil
@@ -9007,6 +9532,7 @@ private struct NativePreviewPipeline {
             func inferDetections(
               _ frame: DecodedFrame
             ) async throws -> [Detection] {
+              guard let detector else { return [] }
               let token = diagnostics?.begin("detect")
               defer { diagnostics?.end(token, stage: "detect") }
               let detectionStart = Date()
@@ -9183,6 +9709,7 @@ private struct NativePreviewPipeline {
 
             while !control.shouldStop(), let frame = try ring.pop() {
               localDecodedFrames += 1
+              if config.sceneFrames != nil, !belongsToCoreOutput(frame.ptsNanoseconds) { continue }
               if var gate = preRestorationFrameRateGate {
                 let accepted = gate.accepts(frame.ptsNanoseconds)
                 preRestorationFrameRateGate = gate
@@ -9297,7 +9824,16 @@ private struct NativePreviewPipeline {
           let finalOutput = URL(fileURLWithPath: outputFile)
           let finalizingToken = diagnostics?.begin("finalize")
           defer { diagnostics?.end(finalizingToken, stage: "finalize") }
-          if config.isWorker {
+          if let expected = config.sceneFrames {
+            if targetRate == nil, encodedFrames != expected {
+              throw NativePreviewError.export("シーンのフレーム数が一致しません（予定 \(expected)、出力 \(encodedFrames)）")
+            }
+            // A short scene can fit entirely in an FPS slot already emitted by its predecessor.
+            if encodedFrames > 0 {
+              try NativeExportSupport.finishWorkerExport(segments: completedSegments, output: finalOutput,
+                ffmpeg: ffmpegURL, workingDirectory: ffmpegTemporaryDirectory, fastStart: false)
+            }
+          } else if config.isWorker {
             emit([
               "kind": "export_finalizing",
               "generation": config.generation,

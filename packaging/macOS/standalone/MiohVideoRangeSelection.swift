@@ -43,11 +43,11 @@ final class MiohVideoPreviewController: ObservableObject {
     resumeAfterScrubbing = false
   }
 
-  func seek(to seconds: Double, duration: Double) {
+  func seek(to seconds: Double, duration: Double, timescale: CMTimeScale = 60_000) {
     let clamped = min(max(0, seconds), max(0, duration))
     currentSeconds = clamped
     player.seek(
-      to: CMTime(seconds: clamped, preferredTimescale: 60_000),
+      to: CMTime(seconds: clamped, preferredTimescale: timescale),
       toleranceBefore: .zero,
       toleranceAfter: .zero
     )
@@ -69,13 +69,15 @@ final class MiohVideoPreviewController: ObservableObject {
     }
   }
 
-  func togglePlayback(duration: Double) {
+  func togglePlayback(duration: Double, start: Double = 0, timescale: CMTimeScale = 60_000) {
     guard duration > 0 else { return }
     if player.timeControlStatus == .playing {
       player.pause()
       isPlaying = false
     } else {
-      if currentSeconds >= duration - 0.01 { seek(to: 0, duration: duration) }
+      if currentSeconds >= duration - 0.01 {
+        seek(to: start, duration: duration, timescale: timescale)
+      }
       player.play()
       isPlaying = true
     }
@@ -84,6 +86,22 @@ final class MiohVideoPreviewController: ObservableObject {
   func pause() {
     player.pause()
     isPlaying = false
+  }
+}
+
+/// The picture only: AVKit's own controls have a fixed 15-second skip, so the selector below supplies the controls.
+struct MiohVideoPreviewSurface: NSViewRepresentable {
+  let player: AVPlayer
+
+  func makeNSView(context: Context) -> AVPlayerView {
+    let view = AVPlayerView()
+    view.controlsStyle = .none
+    view.player = player
+    return view
+  }
+
+  func updateNSView(_ view: AVPlayerView, context: Context) {
+    if view.player !== player { view.player = player }
   }
 }
 
@@ -102,14 +120,60 @@ struct MiohVideoRangeSelector: View {
 
   @StateObject private var preview = MiohVideoPreviewController()
   @FocusState private var focusedField: TimeInputField?
+  @State private var isHoveringPreview = false
+
+  /// Shown over the picture while the pointer is on it.
+  private var skipControls: some View {
+    HStack(spacing: 14) {
+      skipButton(-10, label: "10秒戻る") { Image(systemName: "gobackward.10") }
+      skipButton(-1, label: "1秒戻る") { Text("-1") }
+      Button {
+        preview.togglePlayback(duration: duration)
+      } label: {
+        Image(systemName: preview.isPlaying ? "pause.fill" : "play.fill")
+          .frame(width: 24, height: 24)
+          .contentShape(Rectangle())
+      }
+      .help(preview.isPlaying ? "一時停止" : "再生")
+      skipButton(1, label: "1秒進む") { Text("+1") }
+      skipButton(10, label: "10秒進む") { Image(systemName: "goforward.10") }
+    }
+    .buttonStyle(.plain)
+    .font(.body.weight(.semibold).monospacedDigit())
+    .foregroundStyle(.white)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 6)
+    .background(.black.opacity(0.6), in: Capsule())
+  }
+
+  private func skipButton<Icon: View>(
+    _ seconds: Double, label: String, @ViewBuilder icon: () -> Icon
+  ) -> some View {
+    Button {
+      preview.seek(to: preview.currentSeconds + seconds, duration: duration)
+    } label: {
+      icon()
+        .frame(width: 24, height: 24)
+        .contentShape(Rectangle())
+    }
+    .help(label)
+    .accessibilityLabel(label)
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      VideoPlayer(player: preview.player)
+      MiohVideoPreviewSurface(player: preview.player)
         .frame(maxWidth: .infinity)
         .frame(height: 300)
         .background(Color.black)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(alignment: .bottom) {
+          skipControls
+            .padding(.bottom, 10)
+            .opacity(isHoveringPreview ? 1 : 0)
+            .animation(.easeOut(duration: 0.15), value: isHoveringPreview)
+        }
+        .onHover { isHoveringPreview = $0 }
 
       Slider(
         value: Binding(

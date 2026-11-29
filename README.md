@@ -37,18 +37,13 @@ This repository is the public source/distribution repository for the macOS build
 
 ## Download
 
-The universal build should be published as a GitHub Release asset:
+Download `mioh-universal-0.14.3-022-unsigned.dmg` from the
+[`v0.14.3-022` release](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-022).
+This release adds scene restoration and ROI Refine pack presets, improves
+ROI Refine colour matching and compositing, and adds local MXFP8 pack
+conversion for users with the v6 support files. Model weights are not bundled.
 
-- `mioh-universal-0.14.3-021-unsigned.dmg`
-
-This 021 build is published under the `v0.14.3-021` release. It adds the ROI
-Refine pack installer (`install-roi-refine.zsh`: download the converted pack from
-the gated Hugging Face repository `okatti/mioh-roi-refine`, or convert it
-locally from the official Sulphur 2 checkpoint), selectable ROI Refine steps
-(1-8, default 2), resumable interrupted exports, and drops the 256 px ROI Refine
-window. Model weights are not bundled.
-
-Large DMG files are not stored directly in git. See [releases/README.md](releases/README.md).
+Large DMG files are distributed through GitHub Releases.
 
 ## Build from source
 
@@ -67,7 +62,7 @@ The build creates:
 
 ```text
 build/macos-standalone-universal/mioh-universal.app
-build/macos-standalone-universal/mioh-universal-0.14.3-021-unsigned.dmg
+build/macos-standalone-universal/mioh-universal-0.14.3-022-unsigned.dmg
 ```
 
 See [packaging/macOS/README.md](packaging/macOS/README.md) for full build

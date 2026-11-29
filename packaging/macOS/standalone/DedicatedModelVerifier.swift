@@ -64,7 +64,7 @@ private struct DedicatedModelVerifier {
     "rfdetr-v6-large-768-fp32.mlmodelc",
   ])
   private static let optionalCoreMLNames = Set([
-    "celfnet-o2-epoch09.mlmodelc", "roi-distill-x2.mlmodelc",
+    "celfnet-o2-epoch09.mlmodelc", "roi-distill-x2.mlmodelc", "roi-distill-v2-x2.mlmodelc", "roi-distill-v3-x2.mlmodelc",
   ])
 
   static func main() async {

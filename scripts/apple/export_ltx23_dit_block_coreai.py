@@ -41,6 +41,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layer-count", type=int, default=1)
     parser.add_argument("--lora", type=Path)
     parser.add_argument("--lora-strength", type=float, default=1.0)
+    parser.add_argument("--lora-separate", action="store_true",
+                        help="keep the LoRA as its own low-rank path (W x + up(down(x)), as PEFT samples) instead of "
+                             "merging it into the bf16 weights, whose rounding loses much of the delta")
+    parser.add_argument("--lora-dtype", choices=("float32", "bfloat16"), default="float32",
+                        help="precision of the --lora-separate path: float32 casts every activation it touches; "
+                             "bfloat16 stays in the activation dtype, as PEFT's result does after its final cast")
     parser.add_argument("--tokens", type=int, default=2560)
     parser.add_argument("--context", type=int, default=1024)
     parser.add_argument("--context-kv", action="store_true",
@@ -56,6 +62,12 @@ def parse_args() -> argparse.Namespace:
                         help="quantized weights with this input group size (0 = bf16; option name kept for compatibility)")
     parser.add_argument("--weight-bits", type=int, choices=(4, 8), default=8,
                         help="packed weight precision when --int8-group is nonzero (default: 8)")
+    parser.add_argument("--self-attn-skip-input", action="store_true",
+                        help="add a self_attn_skip input (shape [1], 0 or 1): 1 replaces every block's video "
+                             "self-attention with its values, as ltx-core's STG perturbation (SKIP_VIDEO_SELF_ATTN)")
+    parser.add_argument("--stg-blocks", default="",
+                        help="comma list of layers the self_attn_skip input perturbs (default: every block of the "
+                             "group). ltx-trainer validation perturbs block 28 only (stg_blocks default [28])")
     parser.add_argument("--skip-reference-check", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     return parser.parse_args()
@@ -116,8 +128,19 @@ def load_weights(checkpoint: Path, layer: int, lora: Path | None, strength: floa
                 weights[target] = value
         else:
             prefix = f"{PREFIX}.{layer}."
+            if not any(key.startswith(prefix) for key in handle.keys()):
+                prefix = f"transformer_blocks.{layer}."   # ltx-trainer's own checkpoints carry no model.diffusion_model.
             weights = {key[len(prefix):]: handle.get_tensor(key) for key in handle.keys()
                        if key.startswith(prefix) and not any(s in key for s in ("audio", "a2v", "v2a", "av_ca"))}
+            # int8 W8A8 checkpoints (kiyo-ltx-v1): int8 weight rows times a float32 per-output-channel weight_scale
+            for scale_name in [name for name in weights if name.endswith(".weight_scale")]:
+                name = scale_name.removesuffix("_scale")
+                scale = weights.pop(scale_name).float()
+                weights[name] = (weights[name].float() * scale[:, None]).to(torch.bfloat16)
+                # LTX-2.5 has ff_bias false; the MXFP8 linears always add a bias, so a missing one is zeros
+                bias = name.removesuffix(".weight") + ".bias"
+                if bias not in weights:
+                    weights[bias] = torch.zeros(weights[name].shape[0], dtype=torch.bfloat16)
     if lora is not None:
         with safe_open(str(lora), framework="pt") as handle:
             keys = set(handle.keys())
@@ -130,6 +153,19 @@ def load_weights(checkpoint: Path, layer: int, lora: Path | None, strength: floa
                     up = handle.get_tensor(f"{base}.lora_B.weight").float()
                     weights[name] = (weights[name].float() + strength * (up @ down)).to(torch.bfloat16)
     return weights
+
+
+def load_lora_pairs(lora: Path, layer: int, strength: float) -> dict[str, torch.Tensor]:
+    """float32 `<name>.lora_down` (rank x in) and `<name>.lora_up` (out x rank, times strength) per LoRA pair."""
+    pairs: dict[str, torch.Tensor] = {}
+    prefix = f"diffusion_model.transformer_blocks.{layer}."
+    with safe_open(str(lora), framework="pt") as handle:
+        for key in handle.keys():
+            if key.startswith(prefix) and key.endswith(".lora_A.weight"):
+                name = key[len(prefix):-len(".lora_A.weight")]
+                pairs[f"{name}.lora_down"] = handle.get_tensor(key).float()
+                pairs[f"{name}.lora_up"] = handle.get_tensor(f"{prefix}{name}.lora_B.weight").float() * strength
+    return pairs
 
 
 def rms(value: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
@@ -160,6 +196,9 @@ class Linear(torch.nn.Module):
         super().__init__()
         weight = weights[f"{name}.weight"]
         self.register_buffer("bias", weights[f"{name}.bias"].contiguous())
+        # --lora-separate: the low-rank path stays float32, added to the bf16 product as PEFT does
+        self.register_buffer("lora_down", weights.get(f"{name}.lora_down"))
+        self.register_buffer("lora_up", weights.get(f"{name}.lora_up"))
         self.quantized = None
         if INT8_GROUP and weight.shape[1] % INT8_GROUP == 0 and weight.shape[0] >= 64:
             from coreai_torch._compression.custom_layers import WeightDequantizeModule
@@ -185,7 +224,13 @@ class Linear(torch.nn.Module):
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
         weight = self.weight if self.quantized is None else self.quantized()
-        return torch.nn.functional.linear(value, weight.to(value.dtype), self.bias.to(value.dtype))
+        out = torch.nn.functional.linear(value, weight.to(value.dtype), self.bias.to(value.dtype))
+        if self.lora_down is None:
+            return out
+        if self.lora_down.dtype != torch.float32:   # bfloat16 path: no float32 copy of the activations
+            return out + torch.nn.functional.linear(torch.nn.functional.linear(value, self.lora_down), self.lora_up)
+        low_rank = torch.nn.functional.linear(torch.nn.functional.linear(value.float(), self.lora_down), self.lora_up)
+        return (out.float() + low_rank).to(value.dtype)
 
 
 class Attention(torch.nn.Module):
@@ -199,9 +244,10 @@ class Attention(torch.nn.Module):
         self.gate = Linear(weights, f"{name}.to_gate_logits")
         self.register_buffer("q_norm", weights[f"{name}.q_norm.weight"])
 
-    def forward(self, value, context, cosine=None, sine=None, key=None, values=None):
+    def forward(self, value, context, cosine=None, sine=None, key=None, values=None, skip=None):
         """`key` (normalised) and `values` may come precomputed, (S, HEADS * HEAD_DIM) each; then `context` is
-        unused."""
+        unused. `skip` (shape [1], 0 or 1) blends the attention output towards the values themselves before the
+        gate, as ltx-core's perturbation mask (`out * mask + v * (1 - mask)`) does for STG."""
         tokens = value.shape[0]
         query = rms(self.q(value), self.q_norm).reshape(tokens, HEADS, HEAD_DIM).transpose(0, 1)
         if key is None:
@@ -211,6 +257,8 @@ class Attention(torch.nn.Module):
         if cosine is not None:
             query, key = rope(query, cosine, sine), rope(key, cosine, sine)
         attended = torch.nn.functional.scaled_dot_product_attention(query[None], key[None], values[None])[0]
+        if skip is not None:   # self-attention only: the values are per token there
+            attended = attended * (1 - skip) + values * skip
         gates = 2.0 * torch.sigmoid(self.gate(value))                       # (tokens, heads)
         attended = attended.transpose(0, 1) * gates[..., None]
         return self.out(attended.reshape(tokens, HEADS * HEAD_DIM))
@@ -226,12 +274,12 @@ class Block(torch.nn.Module):
         self.register_buffer("table", weights["scale_shift_table"])
         self.register_buffer("prompt_table", weights["prompt_scale_shift_table"])
 
-    def forward(self, x, modulation, row_select, prompt_modulation, context, cosine, sine):
+    def forward(self, x, modulation, row_select, prompt_modulation, context, cosine, sine, skip=None):
         ada = (self.table.float()[None] + modulation.float()).to(x.dtype)      # (rows, 9, dim)
         per_token = (row_select @ ada.reshape(ada.shape[0], -1)).reshape(-1, ADA, DIM)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp, shift_q, scale_q, gate_q = per_token.unbind(1)
         normalized = rms(x) * (1 + scale_msa) + shift_msa
-        x = x + self.attn1(normalized, normalized, cosine, sine) * gate_msa
+        x = x + self.attn1(normalized, normalized, cosine, sine, skip=skip) * gate_msa
         shift_kv, scale_kv = (self.prompt_table.to(prompt_modulation.dtype) + prompt_modulation).unbind(0)
         x = x + self.attn2(rms(x) * (1 + scale_q) + shift_q, context * (1 + scale_kv) + shift_kv) * gate_q
         hidden = torch.nn.functional.gelu(self.ff_in(rms(x) * (1 + scale_mlp) + shift_mlp), approximate="tanh")
@@ -272,6 +320,25 @@ class Group(torch.nn.Module):
         x = values[0]
         for block in self.blocks:
             x = block(x, *values[1:])
+        return x.float() + salt.sum()
+
+
+class SkipGroup(Group):
+    """Group with a self_attn_skip input (shape [1]): 1 is ltx-core's STG perturbation on every block (the video
+    self-attention output replaced by its values), 0 the plain blocks. One asset serves both passes, so the
+    weights are held once."""
+
+    def __init__(self, blocks: list[Block], perturbed: list[bool] | None = None) -> None:
+        super().__init__(blocks)
+        # which of the blocks the skip reaches (ltx-trainer STG perturbs only stg_blocks, by default [28])
+        self.perturbed = perturbed or [True] * len(blocks)
+
+    def forward(self, x, modulation, row_select, prompt_modulation, context, cosine, sine, self_attn_skip, salt):
+        values = [v.to(torch.bfloat16) for v in (x, modulation, row_select, prompt_modulation, context, cosine, sine)]
+        skip = self_attn_skip.to(torch.bfloat16)
+        x = values[0]
+        for block, perturbed in zip(self.blocks, self.perturbed):
+            x = block(x, *values[1:], skip=skip if perturbed else None)
         return x.float() + salt.sum()
 
 
@@ -319,7 +386,7 @@ def check_against_ltx_core(weights: dict[str, torch.Tensor]) -> float:
     reference = BasicAVTransformerBlock(
         video=TransformerConfig(DIM, HEADS, HEAD_DIM, DIM, apply_gated_attention=True, cross_attention_adaln=True),
         rope_type=LTXRopeType.SPLIT, norm_eps=EPS, attention_ops=AttentionOps())
-    reference.load_state_dict({k: v.float() for k, v in weights.items()}, strict=True)
+    reference.load_state_dict({k: v.float() for k, v in weights.items() if ".lora_" not in k}, strict=True)
     reference = reference.eval()
     mine = Block({k: v.float() for k, v in weights.items()}).eval()
     x, modulation, row_select, prompt_modulation, context, cosine, sine, _ = example_inputs(64, 16, 2, torch.float32, 1)
@@ -342,11 +409,14 @@ def export(group: torch.nn.Module, inputs, destination: Path, identity: str, max
     import coreai_torch
 
     context_kv = isinstance(group, KVGroup)
+    skip_input = isinstance(group, SkipGroup)
     dynamic_shapes = None
     if max_tokens:
         tokens = torch.export.Dim("tokens", min=2, max=max_tokens)
-        # x, modulation, row_select, prompt_modulation|context_key, context|context_value, rope_cosine, rope_sine, salt
-        dynamic_shapes = ({0: tokens}, None, {0: tokens}, None, None, {1: tokens}, {1: tokens}, None)
+        # x, modulation, row_select, prompt_modulation|context_key, context|context_value, rope_cosine, rope_sine,
+        # [self_attn_skip,] salt
+        dynamic_shapes = ({0: tokens}, None, {0: tokens}, None, None, {1: tokens}, {1: tokens}) \
+            + ((None,) if skip_input else ()) + (None,)
     exported = torch.export.export(group, inputs, dynamic_shapes=dynamic_shapes)
     exported = exported.run_decompositions(coreai_torch.get_decomp_table())
     converter = coreai_torch.TorchConverter()
@@ -354,7 +424,7 @@ def export(group: torch.nn.Module, inputs, destination: Path, identity: str, max
         exported,
         input_names=["x", "modulation", "row_select",
                      *(["context_key", "context_value"] if context_kv else ["prompt_modulation", "context"]),
-                     "rope_cosine", "rope_sine", f"salt_{identity}"],
+                     "rope_cosine", "rope_sine", *(["self_attn_skip"] if skip_input else []), f"salt_{identity}"],
         output_names=["x_out"],
         entrypoint_name="main")
     program = converter.to_coreai()
@@ -374,7 +444,7 @@ def benchmark(asset: Path, inputs, reference: torch.Tensor, repeats: int, identi
     function = model.load_function("main")
     load_seconds = time.perf_counter() - start
     names = ["x", "modulation", "row_select", "prompt_modulation", "context", "rope_cosine", "rope_sine",
-             f"salt_{identity}"]
+             *(["self_attn_skip"] if len(inputs) == 9 else []), f"salt_{identity}"]
     feeds = {name: NDArray(np.ascontiguousarray(value.numpy().astype(np.float32))) for name, value in zip(names, inputs)}
 
     async def call():
@@ -406,19 +476,42 @@ def main() -> int:
     layers = range(args.layer, args.layer + args.layer_count)
     blocks, report = [], {"layers": list(layers), "tokens": args.tokens, "context": args.context,
                           "int8Group": args.int8_group, "weightBits": args.weight_bits,
-                          "maxTokens": args.max_tokens, "contextKV": args.context_kv}
+                          "maxTokens": args.max_tokens, "contextKV": args.context_kv,
+                          "loraStrength": args.lora_strength, "loraSeparate": args.lora_separate,
+                          "loraDtype": args.lora_dtype if args.lora_separate else None,
+                          "selfAttentionSkipInput": args.self_attn_skip_input}
+    stg_blocks = [int(v) for v in args.stg_blocks.split(",") if v.strip()]
+    if args.self_attn_skip_input:   # the layers this group's self_attn_skip perturbs
+        report["selfAttentionSkipLayers"] = [layer for layer in range(args.layer, args.layer + args.layer_count)
+                                             if not stg_blocks or layer in stg_blocks]
     for layer in layers:
-        weights = load_weights(args.checkpoint, layer, args.lora, args.lora_strength)
+        weights = load_weights(args.checkpoint, layer, None if args.lora_separate else args.lora, args.lora_strength)
+        if args.lora_separate and args.lora is not None:
+            pairs = load_lora_pairs(args.lora, layer, args.lora_strength)
+            weights.update({k: v.to(getattr(torch, args.lora_dtype)) for k, v in pairs.items()})
         if not args.skip_reference_check and layer == args.layer:
             report["ltxCoreRelativeError"] = check_against_ltx_core(weights)
             print("ltx-core check", report["ltxCoreRelativeError"], flush=True)
         blocks.append(Block(weights, context_kv=args.context_kv).eval())
     identity = hashlib.sha256(f"{args.checkpoint.name}:{args.lora}:{args.layer}:{args.layer_count}".encode()).hexdigest()[:16]
+    if args.lora_strength != 1.0 or args.self_attn_skip_input:   # keep 1.0 / plain identities as before
+        identity = hashlib.sha256(
+            f"{identity}:{args.lora_strength}:{args.self_attn_skip_input}:{args.stg_blocks}".encode()).hexdigest()[:16]
+    if args.lora_separate:
+        identity = hashlib.sha256(f"{identity}:lora-separate".encode()).hexdigest()[:16]
+        if args.lora_dtype != "float32":
+            identity = hashlib.sha256(f"{identity}:{args.lora_dtype}".encode()).hexdigest()[:16]
     salt = args.layer + 1
     report["saltInput"], report["saltWidth"] = f"salt_{identity}", salt
-    group = (KVGroup(blocks) if args.context_kv else Group(blocks)).eval()
+    if args.context_kv and args.self_attn_skip_input:
+        raise SystemExit("--self-attn-skip-input is not available with --context-kv")
+    group = (KVGroup(blocks) if args.context_kv else SkipGroup(blocks, [layer in report["selfAttentionSkipLayers"] for layer in layers])
+             if args.self_attn_skip_input
+             else Group(blocks)).eval()
     inputs = (kv_example_inputs(args.tokens, args.context, args.rows, len(blocks), salt, seed=1) if args.context_kv
               else example_inputs(args.tokens, args.context, args.rows, torch.float32, salt, seed=1))
+    if args.self_attn_skip_input:   # trace with the skip as an input; benchmark the plain pass
+        inputs = inputs[:-1] + (torch.zeros(1), inputs[-1])
     tic = time.perf_counter()
     export(group, inputs, args.output, identity, args.max_tokens)
     report["exportSeconds"] = round(time.perf_counter() - tic, 1)

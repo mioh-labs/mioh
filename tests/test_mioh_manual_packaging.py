@@ -39,7 +39,7 @@ def test_manual_explains_roi_refine_installation_and_controls() -> None:
     for label in (
         "install-roi-refine.zsh",
         "okatti/mioh-roi-refine",
-        "--mode build",
+        "--fps",
         "ROI Refineの操作と注意点",
         "ステップ数",
         "機械生成",

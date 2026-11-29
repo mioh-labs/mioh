@@ -1,9 +1,9 @@
 # mioh ユーザーマニュアル
 
-バージョン 0.14.3-021
+バージョン 0.14.3-022
 
 対象: mioh-universal for macOS
-改訂日: 2026年10月2日
+改訂日: 2026年11月29日
 
 ## 1. miohについて
 
@@ -23,7 +23,7 @@ miohは、動画内のモザイク領域を検出し、復元モデルで処理�
 
 ## 2. インストールと起動
 
-1. [miohのv0.14.3-021リリース](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-021)から`mioh-universal-0.14.3-021-unsigned.dmg`を入手します。
+1. [miohのv0.14.3-022リリース](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-022)から`mioh-universal-0.14.3-022-unsigned.dmg`を入手します。
 2. `mioh-universal.app`を`Applications`へドラッグします。
 3. 次節のモデルダウンロードと変換を完了します。
 4. Applicationsフォルダからmiohを起動します。
@@ -86,31 +86,22 @@ zsh "$APP/Contents/Resources/model-tools/install-swiftvr-models.zsh" --app "$APP
 
 ROI Refineは、BasicVSR++で復元したROIを生成モデル（LTX-2.3派生のSulphur 2に、mioh用のIC-LoRAを適用したもの）で描き直すROIエンハンサーです。macOS 27以降とApple Siliconが必要で、書き出し専用です。モデル一式（パック）はアプリの外に保存されるため、アプリを更新しても残ります。
 
-パックはHugging Faceの`okatti/mioh-roi-refine`で配布しています。このリポジトリは同意制です。
+初回導入では、配布リポジトリ`okatti/mioh-roi-refine`から変換済みのv5パックを取得できます。このリポジトリは手動承認制です。
 
-1. ブラウザでリポジトリのページを開き、LTX-2 Community Licenseと利用制限（Attachment A）に同意します。
-2. ターミナルで`hf auth login`を実行し、Hugging Faceのアクセストークンを登録します。環境変数`HF_TOKEN`でも構いません。
-
-導入方法は2通りあります。
+1. ブラウザでリポジトリのページを開き、アクセスを申請します。LTX-2 Community Licenseと利用制限（Attachment A）への同意が必要です。
+2. 承認されたら、ターミナルで`hf auth login`を実行し、Hugging Faceのアクセストークンを登録します。環境変数`HF_TOKEN`でも構いません。
+3. 次のコマンドを実行します。
 
 ```zsh
 APP=/Applications/mioh-universal.app
-# 変換済みパックをダウンロードする（標準、約18 GiB）
 zsh "$APP/Contents/Resources/model-tools/install-roi-refine.zsh" --app "$APP"
-# 公式のSulphur 2チェックポイントから手元で変換する
-zsh "$APP/Contents/Resources/model-tools/install-roi-refine.zsh" --app "$APP" --mode build \
-  --workspace /path/to/fast-disk/ROIRefine
 ```
 
-- **ダウンロード**：変換済みのパックを取得するだけで、最も簡単です。空き容量は約20 GiB必要です。
-- **手元で変換**（`--mode build`）：次のものを取得し、アプリ同梱のCore AI変換ツールでパックを作ります。
-  - 公式のSulphur 2 distilledチェックポイント（約43 GiB）
-  - LTX-2のソース
-  - 配布リポジトリのLoRA、プロンプト埋め込み、サーバー
+v5のダウンロードには約20 GiBの空き容量が必要です。v6 MXFP8をローカルで変換する場合は、別途入手済みのv6補助ファイルを用意し、`build-roi-refine-v6.zsh --support /path/to/v6-support`を使います。空き容量の目安は全フレームレートで約130 GiB、`--fps 29.970`のように1種類に絞ると約100 GiBです。
 
-  変換されるのは、DiT 12グループ、VAE、窓ごとの定数です。空き容量は約70 GiB必要です。チェックポイントやLTX-2のソースが手元にある場合は、`--checkpoint`と`--ltx-source`で指定できます。途中で失敗した場合は、同じコマンドを再実行してください。完成した部分は再利用されます。
+標準の保存先は`~/Library/Application Support/mioh/ROIRefine/`です。完了時に表示されたフォルダを、復元タブのROIエンハンサー → ROI Refineで選びます。
 
-パックの保存先は、標準では`~/Library/Application Support/mioh/ROIRefine/pack-sulphur-iclora1750-v5`です。`--pack`で変更でき、`--verify-only`で不足ファイルを確認できます。完了後は、表示されたパックフォルダを、miohの「復元」→「ROIエンハンサー」→「ROI Refine」のモデル選択で指定します。
+パックが推奨するステップ数とガイダンス（CFG・STG・補正）を持っている場合は、ROI Refineの設定に「このパックのおすすめ」の選択が出ます。選ぶと変わるのはこの4つだけで、選ぶまで現在の設定は変わりません。推奨はパックの`roi-refine-pack.json`の`presets`に、`name`、`steps`、`cfg`、`stg`、`rescale`として書きます。
 
 ROI Refineは、元の映像にない細部を推測して描きます。LTX-2のライセンス（Attachment A）により、生成物を共有する場合は機械生成であることを明示する必要があります。未成年が関わる素材への使用や、本人の同意のないなりすましには使用できません。
 
@@ -139,13 +130,13 @@ uv run --no-project --python 3.12 --with reportlab \
 zsh packaging/macOS/standalone/build_universal_app.sh
 ```
 
-成果物は`build/macos-standalone-universal/mioh-universal.app`と`build/macos-standalone-universal/mioh-universal-0.14.3-021-unsigned.dmg`です。ビルドはモデルなしの配布物を作成します。モデルを使うMacでは、アプリのインストール後に2.1節のダウンロード・変換を行ってください。ビルド用スクリプトはアプリ本体とCore AIヘルパーを別々のmacOSターゲット向けにコンパイルします。
+成果物は`build/macos-standalone-universal/mioh-universal.app`と`build/macos-standalone-universal/mioh-universal-0.14.3-022-unsigned.dmg`です。ビルドはモデルなしの配布物を作成します。モデルを使うMacでは、アプリのインストール後に2.1節のダウンロード・変換を行ってください。ビルド用スクリプトはアプリ本体とCore AIヘルパーを別々のmacOSターゲット向けにコンパイルします。
 
 ビルド後は次を確認します。`hdiutil verify`の成功に加え、アプリ内のPythonと2本のモデルツールが存在することが重要です。
 
 ```zsh
 APP=build/macos-standalone-universal/mioh-universal.app
-DMG=build/macos-standalone-universal/mioh-universal-0.14.3-021-unsigned.dmg
+DMG=build/macos-standalone-universal/mioh-universal-0.14.3-022-unsigned.dmg
 test -x "$APP/Contents/Resources/runtime/bin/python3.12"
 test -f "$APP/Contents/Resources/model-tools/download-mioh-models.zsh"
 test -f "$APP/Contents/Resources/model-tools/convert-mioh-models.zsh"
@@ -186,6 +177,8 @@ shasum -a 256 "$DMG"
 外付けSSDを一時フォルダに指定する場合は、処理中に取り外さないでください。空き容量が少ないディスクや低速なネットワークドライブは避けてください。
 
 ### 実行
+
+基本タブの「シーン別復元」で「シーンごとに復元モデルを指定」を有効にし、「シーンを検出」を押すと、各区間に復元モデルを指定できます。「復元しない」を選ぶと、その区間は元の映像を使います。
 
 | 項目 | 推奨 | 説明 |
 | --- | --- | --- |
@@ -277,11 +270,11 @@ ROIエンハンサーはBasicVSR++の後に追加する細部強化処理です�
 | 方式 `なし` | 追加エンハンサーを無効化します。BasicVSR++による復元自体は実行されます。 |
 | SwiftVR | シーン内の複数フレームを2xまたは4xで処理します。書き出し専用、macOS 27以降。 |
 | ROI Distill | 5フレームのCore MLモデルで、256pxの一次復元を512pxに補強します。専用`.mlmodelc`または`.mlpackage`を選択します。 |
-| ROI Refine | LTX-2.3のIC-LoRAパックで、シーンのROIを384px・512px（任意で1024px）の内部窓で描き直します。書き出し専用です。パックの導入は2.2節を参照してください。 |
+| ROI Refine | LTX-2.3のIC-LoRAパックでシーンのROIを描き直します。書き出し専用です。内部サイズはパックと設定に応じて決まります。 |
 | モデル | フォルダボタンから各方式のローカルモデルまたはパックを選択します。方式ごとに最後の選択が保持されます。 |
-| 倍率 | SwiftVRは2xまたは4x、ROI DistillとROI Refineは2xです。最終動画全体の解像度を2倍・4倍にする設定ではありません。 |
+| 倍率 | SwiftVRで2xまたは4xを選択できます。倍率はROIに適用されます。 |
 | 強度 | 0なら結果へ混ぜません。1ならエンハンサー結果を最大限使用します。 |
-| 揺らぎ低減 | Appleの時間方向ノイズ除去を検出マスク内に適用します。0で無効です。 |
+| 揺らぎ低減 | SwiftVRとROI Distillで、Appleの時間方向ノイズ除去を検出マスク内に適用します。0で無効です。 |
 | 枠のなめらかさ | エンハンサーに渡す切り出し枠を前後フレームでならします。0で無効です。 |
 
 ROIエンハンサーは存在しない細部を推測して追加するため、強度を上げると色味、肌の質感、輪郭が不自然になることがあります。必ず同じ短い場面で「なし」と比較してください。ROI Refineの1024px窓は大幅に遅く、常に512pxより良くなるわけではありません。
@@ -307,20 +300,19 @@ SwiftVRはBasicVSR++の一次復元を置き換えず、復元後に適用しま
 
 1. 2.2節の手順でROI Refineのパックを導入し、「復元」タブでROIエンハンサーの方式を「ROI Refine」にします。
 2. 「モデル」のフォルダボタンから、導入スクリプトが最後に表示したパックフォルダを選びます。`roi-refine-pack.json`、`blocks`、`constants`が入ったフォルダです。
-3. まず短い範囲を書き出して確認します。ROI Refineはローカルの書き出し専用です。Expert ROIをオフにして使います。
+3. まず短い範囲を書き出して確認します。ROI Refineはローカルの書き出し専用です。Sulphur 2を復元モデルとして選択すると、ROIエンハンサーの方式選択は無効になります。
 
 | ROI Refine項目 | 範囲・初期値 | 説明 |
 | --- | --- | --- |
-| 高速モード | オフ | 内部計算を最大384pxにし、窓間の引き継ぎを1フレームにします。詳細設定より優先されます。 |
-| 内部計算の最大サイズ | 384/512/1024px、初期値512px | 描き直す窓の大きさの上限です。小さいROIも384pxで描きます。1024pxは約6倍遅く、細部の差は小さい設定です。 |
-| 窓間の引き継ぎ | 1/9フレーム、初期値9 | 33フレームの窓同士で引き継ぐフレーム数です。1の方が速くなります。 |
-| ステップ数 | 1-8、初期値2 | ノイズ除去の回数です。処理時間はほぼ回数に比例します。2が標準で、3と同等の見た目で約3割速くなります。4以上は強いノイズから描き始めるため、元の形から離れやすくなります。 |
-| 大きいROIにROI Distillを重ねる | オン | 元の切り出しが512pxを超えるROIに、ROI Distillの細部を上乗せします。ROI Distillモデルが導入されている場合だけ有効です。 |
-| 強度・枠のなめらかさ・なじませ範囲・揺らぎ低減 | SwiftVRと同じ | SwiftVRの表と同じ意味です。 |
+| 品質プリセット | 1-10、カスタム | サイズ、ステップ数、窓、引き継ぎ、最大クリップ長をまとめて設定します。 |
+| 内部計算の最大サイズ | 256/384/512/768/1024px | 窓の上限です。使用できるサイズはパックに依存します。 |
+| 窓の長さと引き継ぎ | 33/65/89/121フレーム、引き継ぎは0/1/9/17 | 窓の長さと隣接する窓のつなぎ方を設定します。 |
+| ステップ数 | 1-8 | 窓ごとのノイズ除去回数です。実行時はパックが対応する範囲で処理します。 |
+| 大きいROIにROI Distillを重ねる | オン | 最小ROIサイズ、モデルの版、強さを指定できます。選んだ版のCore MLモデルが必要です。 |
 
 ROI Refineは、場面ごとに常駐サーバーで処理します。サーバーはメモリを約8〜18 GB使い、並列数に関係なく1レーンで動きます。処理時間はROIの多さで大きく変わります。M5 Proでは、モザイクが続く180フレームの場面1つに、512px・2ステップで約40秒かかります。
 
-設定を変えて書き出し直すと、中断済みセグメントからの再開は使えず、最初から処理します。描き直しの結果はシード値で変わり、元の映像とは異なる細部が出ます。輪郭のちらつきや不自然な形が気になる場合は、強度、枠のなめらかさ、なじませ範囲を調整してください。
+設定を変えて書き出し直すと、中断済みセグメントからの再開は使えず、最初から処理します。描き直しの結果はシード値で変わります。輪郭や細部に違和感がある場合は、短い範囲で強度や生成後の補正を確認してください。
 
 ## 8. 検出タブ
 
@@ -388,6 +380,8 @@ VR検出モデルの重みはUniversal版やGitHub Releaseには同梱せず、�
 
 スワップが増えて処理速度が低下する場合は、並列数を1へ戻し、最大クリップ長または復元チャンク数を小さくしてください。並列数を増やすことが常に高速化につながるわけではありません。
 
+<!-- pagebreak -->
+
 ## 11. 設定タブ
 
 「現在の設定をデフォルトに保存」を押すと、各タブの値を現在のmacOSユーザー用設定として保存します。次回起動時に自動適用されます。
@@ -396,8 +390,6 @@ VR検出モデルの重みはUniversal版やGitHub Releaseには同梱せず、�
 - 「初期値に戻す」: 保存値を削除し、工場出荷時の値へ戻します。
 - ログ、進捗、実行中状態は保存されません。
 - 入力・出力パスも保存対象です。外付けドライブを取り外した場合は選び直してください。
-
-<!-- pagebreak -->
 
 ## 12. 独立アプリ「Mioh Upscaler」
 
@@ -564,4 +556,4 @@ ROIエンハンサー強度、テクスチャ、ディテール、シャープ�
 | メモリ | 掃除間隔1、空き4GB、MPS比率0.46 |
 | 再生 | バッファ8秒、通常、SBS左右、左目、視野角60度 |
 
-本マニュアルのインストール・ビルド・モデル導入手順はmioh-universal 0.14.3-021の配布スクリプトを基準にしています。画面項目は配布版や選択したモデルにより異なる場合があります。
+本マニュアルのインストール・ビルド・モデル導入手順はmioh-universal 0.14.3-022の配布スクリプトを基準にしています。画面項目は配布版や選択したモデルにより異なる場合があります。

@@ -7,11 +7,127 @@ import SwiftUI
 
 private let appProgressPrefix = "@@LADA_PROGRESS@@"
 private let miohMaximumClipFrames = 180
+/// Without BasicVSR++ nothing limits a clip to what that model holds: a clip is one ROI Refine scene. The mosaic-only pack
+/// was trained on 121-frame windows with a hop of 88 (the t121-h88 materials), so by default a clip is one such window and
+/// the next clip starts 88 frames later (33 frames shared and cross-faded). A longer clip is allowed, but memory limits it:
+/// a 605-frame scene peaked at 49 GB in the generation server on a 48 GB Mac (swapping), so 300 frames is the ceiling.
+private let miohMosaicOnlyMaximumClipFrames = 300
+private let miohMosaicOnlyDefaultClipFrames = 121
+private let miohMosaicOnlyTemporalOverlap = 33
+private let miohMosaicOnlyWindowHop = 88
+
+/// The step counts a ROI Refine pack holds schedules for, from its manifest. Older packs do not say.
+func miohROIRefineStepRange(packPath: String) -> ClosedRange<Int> {
+  let manifest = URL(fileURLWithPath: packPath, isDirectory: true).appendingPathComponent("roi-refine-pack.json")
+  guard let data = try? Data(contentsOf: manifest),
+    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    let range = object["stepRange"] as? [Int], range.count == 2, range[0] >= 1, range[0] <= range[1]
+  else { return 1...8 }
+  return range[0]...range[1]
+}
+
+/// The log tab's short form: routine ROI Refine and detection lines leave, problems stay.
+func miohSimpleLog(_ log: String) -> String {
+  let routine = ["ROI Refine:", "roi-refine:", "Detection", "Swift native detection"]
+  let problems = ["lost", "kept", "unavailable", "fail", "error", "エラー", "失敗"]
+  return log.split(separator: "\n", omittingEmptySubsequences: false).filter { line in
+    guard routine.contains(where: { line.hasPrefix($0) }) else { return true }
+    let lower = line.lowercased()
+    return problems.contains { lower.contains($0) }
+  }.joined(separator: "\n")
+}
+
+/// A named set of ROI Refine values the user saved. Only values that shape the result: no paths, no input or output,
+/// and no memory tuning, which belongs to the Mac rather than to the look.
+struct ROIRefineSavedSettings: Codable, Equatable {
+  var roiRefineWindowSide: Int
+  var roiRefineSteps: Int
+  var roiRefineWindowFrames: Int
+  var roiRefineOverlapWindows: Bool
+  var roiRefineOverlapHop: Int
+  var roiRefineContinuationFrames: Int
+  var useMaxClipLength: Bool
+  var maxClipLength: Int
+  var roiRefineCFGScale: Double
+  var roiRefineSTGScale: Double
+  var roiRefineGuidanceRescale: Double
+  var roiRefinePreserveRestoration: Bool
+  var roiRefineMaximumNoiseSigma: Double
+  var roiRefineOutputCorrections: Bool
+  var roiRefineColourMatch: Bool
+  var roiRefineTemporalNoiseCorrelation: Double
+  var roiRefineDistill: Bool
+  var roiRefineDistillMinimumCrop: Int
+  /// Which ROI Distill model the ROI Refine layer uses: "v1" (roi-distill-x2) or "v2" (roi-distill-v2-x2), or "v3" (roi-distill-v3-x2).
+  var roiDistillVersion: String? = nil
+  /// How much of Distill's detail the ROI Refine layer adds, 0...1 (absent in older saves: 0.5).
+  var roiRefineDistillStrength: Double? = nil
+  var swiftVRTemporalFilter: Double
+  var swiftVRStabilizationRadius: Int
+  var swiftVRFrameSmoothing: Int
+  var roiEnhancerStrength: Double
+}
+
+struct ROIRefineSavedPreset: Codable, Equatable {
+  var name: String
+  var settings: ROIRefineSavedSettings
+}
+
+/// One step of the ROI Refine quality scale. Levels run from fastest to heaviest; a higher level costs more time and
+/// memory, which does not by itself prove a better picture. Clip lengths are 8n + 1 (no repeated frames at the VAE)
+/// and long enough for the window plan to use the overlap or the continuation.
+struct ROIRefineQualityPreset {
+  let level: Int
+  let side: Int
+  let steps: Int
+  let window: Int
+  let overlap: Bool
+  let hop: Int
+  let continuation: Int
+  let clip: Int
+
+  static let all = [
+    ROIRefineQualityPreset(level: 1, side: 256, steps: 2, window: 33, overlap: false, hop: 0, continuation: 1, clip: 97),
+    ROIRefineQualityPreset(level: 2, side: 256, steps: 3, window: 33, overlap: false, hop: 0, continuation: 1, clip: 97),
+    ROIRefineQualityPreset(level: 3, side: 256, steps: 4, window: 33, overlap: false, hop: 0, continuation: 1, clip: 97),
+    ROIRefineQualityPreset(level: 4, side: 384, steps: 2, window: 33, overlap: false, hop: 0, continuation: 1, clip: 97),
+    ROIRefineQualityPreset(level: 5, side: 384, steps: 3, window: 33, overlap: false, hop: 0, continuation: 1, clip: 97),
+    ROIRefineQualityPreset(level: 6, side: 512, steps: 3, window: 33, overlap: false, hop: 0, continuation: 9, clip: 105),
+    ROIRefineQualityPreset(level: 7, side: 512, steps: 4, window: 33, overlap: true, hop: 24, continuation: 9, clip: 105),
+    ROIRefineQualityPreset(level: 8, side: 512, steps: 4, window: 65, overlap: true, hop: 48, continuation: 9, clip: 113),
+    ROIRefineQualityPreset(level: 9, side: 512, steps: 4, window: 121, overlap: false, hop: 0, continuation: 9, clip: 145),
+    ROIRefineQualityPreset(level: 10, side: 512, steps: 4, window: 121, overlap: true, hop: 64, continuation: 9, clip: 177),
+    ROIRefineQualityPreset(level: 11, side: 768, steps: 4, window: 121, overlap: false, hop: 0, continuation: 9, clip: 145),
+    ROIRefineQualityPreset(level: 12, side: 768, steps: 6, window: 121, overlap: true, hop: 64, continuation: 9, clip: 177),
+    ROIRefineQualityPreset(level: 13, side: 1024, steps: 8, window: 121, overlap: true, hop: 64, continuation: 9, clip: 177),
+  ]
+
+  var label: String {
+    let joining = overlap ? "重ね\(hop)" : "引き継ぎ\(continuation)"
+    return "\(level)：\(side)px・\(steps)ステップ・窓\(window)・\(joining)・クリップ\(clip)"
+  }
+}
+private let sulphurStructureGuideRestorationModel = "sulphur2-structure-guide-v4-coreai"
+/// The Sulphur 2 pack as the restoration model itself: no BasicVSR++, the generation stage reads the original mosaic
+/// crop only (a pack without control maps, which are made from a BasicVSR++ restoration).
+private let mosaicOnlyRestorationModel = "sulphur2-mosaic-only-v1"
+/// Marker the restoration "runner" carries when no BasicVSR++ runner is involved (see PassthroughRestorer).
+private let passthroughRestorationRunner = "passthrough"
+/// Restoration models whose generation pack is the restoration stage (the ROI enhancer is off).
+func isIntegratedPackRestoration(_ identifier: String) -> Bool {
+  identifier == sulphurStructureGuideRestorationModel || identifier == mosaicOnlyRestorationModel
+}
 func L(_ key: String) -> String {
   NSLocalizedString(key, comment: "")
 }
 
 func restorationModelLabel(_ identifier: String) -> String {
+  if identifier == sulphurStructureGuideRestorationModel {
+    return L("Sulphur 2 構造ガイド v4（BasicVSR++＋生成復元）")
+  }
+  if identifier == mosaicOnlyRestorationModel {
+    return L("Sulphur 2 モザイクのみ生成復元（BasicVSRなし）")
+  }
   return L(identifier)
 }
 
@@ -75,6 +191,8 @@ struct NativeExportConfiguration: Codable, Sendable {
   let decodeEndNanoseconds: Int64?
   let outputCoreStartNanoseconds: Int64?
   let outputCoreEndNanoseconds: Int64?
+  var sceneFrames: Int? = nil
+  var scenePreviousPTS: Int64? = nil
   let workerMode: Bool
   let jobID: String?
   let attemptID: String?
@@ -118,12 +236,35 @@ struct NativeExportConfiguration: Codable, Sendable {
   /// ROI Refine: ROI Distill layered on scenes whose crop exceeds roiRefineDistillMinimumCrop source pixels.
   var roiRefineDistillModel: String? = nil
   var roiRefineDistillMinimumCrop: Int? = nil
+  var roiRefineDistillStrength: Float? = nil
   /// ROI Refine: largest internal LTX canvas. Defaults to 512; 1024 is an explicit quality/cost opt-in.
   var roiRefineMaximumWindowSide: Int? = nil
   /// ROI Refine: temporal continuation frames between 33-frame LTX windows (1 fast, 9 quality).
   var roiRefineConditionFrames: Int? = nil
   /// ROI Refine: denoising steps per window, 1...8 (default 2).
   var roiRefineSteps: Int? = nil
+  /// Sulphur 2 restoration: LTX window length in frames (33, 65, 89 or 121; the pack needs constants-f<N>).
+  var roiRefineWindowFrames: Int? = nil
+  /// Structure-guide pack: step between overlapping LTX window starts in frames; nil chains the windows.
+  var roiRefineWindowHop: Int? = nil
+  /// Sulphur 2 restoration guidance (ltx-trainer validation style): CFG scale, STG scale on the pack's
+  /// perturbed block, and guidance rescale. A pack without self-attention skip runs without STG.
+  var roiRefineCFGScale: Float? = nil
+  var roiRefineSTGScale: Float? = nil
+  var roiRefineGuidanceRescale: Float? = nil
+  var roiRefineOutputCorrections: Bool? = nil
+  var roiRefineColourMatch: Bool? = nil
+  var roiRefineTemporalNoiseCorrelation: Float? = nil
+  var roiRefineSeed: Int? = nil
+  var roiRefineMemoryFirst: Bool? = nil
+  var roiRefineMLXCacheMiB: Int? = nil
+  var roiRefineRingCapacity: Int? = nil
+  var roiRefineAlignedVAE: Bool? = nil
+  var roiRefinePruneTokens: Bool? = nil
+  var roiRefineTensorOpsTile: String? = nil
+  var roiRefinePreserveRestoration: Bool? = nil
+  var roiRefineMaximumNoiseSigma: Float? = nil
+
   let detectionEmptyLookahead: Int
   let detectionMaskReuseSkipFrames: Int
   let detectFaceMosaics: Bool
@@ -163,6 +304,7 @@ struct NativeExportConfiguration: Codable, Sendable {
     case decodeEndNanoseconds
     case outputCoreStartNanoseconds
     case outputCoreEndNanoseconds
+    case sceneFrames, scenePreviousPTS
     case workerMode
     case jobID
     case attemptID
@@ -199,9 +341,27 @@ struct NativeExportConfiguration: Codable, Sendable {
     case swiftVRFrameSmoothing
     case roiRefineDistillModel
     case roiRefineDistillMinimumCrop
+    case roiRefineDistillStrength
     case roiRefineMaximumWindowSide
     case roiRefineConditionFrames
     case roiRefineSteps
+    case roiRefineWindowFrames
+    case roiRefineWindowHop
+    case roiRefineCFGScale
+    case roiRefineSTGScale
+    case roiRefineGuidanceRescale
+    case roiRefineOutputCorrections
+    case roiRefineColourMatch
+    case roiRefineTemporalNoiseCorrelation
+    case roiRefineSeed
+    case roiRefineMemoryFirst
+    case roiRefineMLXCacheMiB
+    case roiRefineRingCapacity
+    case roiRefineAlignedVAE
+    case roiRefinePruneTokens
+    case roiRefineTensorOpsTile
+    case roiRefinePreserveRestoration
+    case roiRefineMaximumNoiseSigma
     case detectionEmptyLookahead
     case detectionMaskReuseSkipFrames
     case detectFaceMosaics
@@ -403,6 +563,7 @@ struct PlatformCapabilities {
     [
       "basicvsrpp-v1.2-coreai-t90", "basicvsrpp-v1.2-coreai-t36",
       "basicvsrpp-v1.2-coreai", "basicvsrpp-v1.2-coreai-variable",
+      mosaicOnlyRestorationModel,
     ]
   }
 
@@ -727,6 +888,8 @@ struct MiohUserDefaultsSnapshot: Codable {
 
   var restorationModel: String
   var customRestorationModel: String
+  /// External Core AI DiT + MLX VAE pack used by the integrated Sulphur restoration model.
+  var sulphurRestorationPack: String?
   var useMaxClipLength: Bool
   var maxClipLength: Int
   var useRestoreMaxFrames: Bool
@@ -759,6 +922,30 @@ struct MiohUserDefaultsSnapshot: Codable {
   var roiRefineContinuationFrames: Int?
   /// ROI Refine denoising steps (1...8).
   var roiRefineSteps: Int?
+  /// Sulphur 2 restoration window length in frames.
+  var roiRefineWindowFrames: Int?
+  /// Overlap the structure-guide pack's LTX windows and average them every denoising step.
+  var roiRefineOverlapWindows: Bool?
+  /// Structure-guide pack guidance (CFG, STG, rescale), used by Sulphur 2 restoration and ROI Refine alike.
+  var roiRefineCFGScale: Double?
+  var roiRefineSTGScale: Double?
+  var roiRefineGuidanceRescale: Double?
+  var roiRefineOutputCorrections: Bool?
+  var roiRefineColourMatch: Bool?
+  var roiRefineTemporalNoiseCorrelation: Double?
+  var roiRefineSeed: Int?
+  var roiRefineMemoryFirst: Bool?
+  var roiRefineMLXCacheMiB: Int?
+  var roiRefineRingCapacity: Int?
+  var roiRefineOverlapHop: Int?
+  var roiRefineAlignedVAE: Bool?
+  var roiRefinePruneTokens: Bool?
+  var roiRefineTensorOpsTile: String?
+  var roiRefinePreserveRestoration: Bool?
+  var roiRefineMaximumNoiseSigma: Double?
+  var roiRefineDistillMinimumCrop: Int?
+  var roiDistillVersion: String?
+  var roiRefineDistillStrength: Double?
   /// Legacy 1024 toggle, retained so older saved settings still decode.
   var roiRefineUse1024Window: Bool?
   var roiRefineFastMode: Bool?
@@ -831,8 +1018,9 @@ struct MiohUserDefaultsSnapshot: Codable {
       mp4FastStart: false,
       restorationModel: capabilities.defaultRestorationModel,
       customRestorationModel: "",
-      useMaxClipLength: false,
-      maxClipLength: 180,
+      sulphurRestorationPack: "",
+      useMaxClipLength: true,
+      maxClipLength: 177,
       useRestoreMaxFrames: false,
       restoreMaxFrames: -1,
       restoreTemporalOverlap: 8,
@@ -858,7 +1046,13 @@ struct MiohUserDefaultsSnapshot: Codable {
       roiRefineDistill: true,
       roiRefineWindowSide: 512,
       roiRefineContinuationFrames: 9,
-      roiRefineSteps: 2,
+      roiRefineSteps: 4,
+      roiRefineWindowFrames: 121,
+      roiRefineOverlapWindows: true,
+      roiRefineCFGScale: 1,
+      roiRefineSTGScale: 1,
+      roiRefineGuidanceRescale: 0.7,
+      roiRefineOverlapHop: 64,
       roiRefineUse1024Window: false,
       roiRefineFastMode: false,
       detectionModel: "v2-coreml",
@@ -889,16 +1083,42 @@ struct MiohUserDefaultsSnapshot: Codable {
   }
 }
 
+/// How much of mioh's settings the window shows. Simple mode runs on the recommended values and shows only what a
+/// normal user chooses; detailed mode is the full, unchanged set of controls.
+enum MiohSettingsMode: String, CaseIterable {
+  case simple
+  case detailed
+
+  static let storageKey = "mioh.settingsMode.v1"
+  /// The mode last chosen. Before any choice: a fresh install starts simple; an install that already remembers
+  /// settings keeps showing everything, so an existing setup is never changed without being asked.
+  static func stored() -> MiohSettingsMode {
+    let defaults = UserDefaults.standard
+    if let raw = defaults.string(forKey: storageKey), let mode = MiohSettingsMode(rawValue: raw) { return mode }
+    return defaults.data(forKey: "mioh.lastProcessingSettings.v1") == nil ? .simple : .detailed
+  }
+}
+
 @MainActor
 final class RestorationRunner: ObservableObject {
   @Published var inputURL: URL? {
     didSet {
       guard inputURL != oldValue else { return }
+      scenes = []
+      scannedSource = nil
+      sceneMode = false
       outputFileName = ""
       refreshOutputPathText()
       refreshSourceInfo(for: inputURL)
     }
   }
+  @Published var sceneMode = false
+  @Published var sceneThreshold = 0.3
+  @Published var sceneMinimumFrames = 30
+  @Published var scenes: [MiohRestorationScene] = []
+  private var scannedSource: MiohSceneSource?
+  private var sceneTask: Task<Void, Never>?
+  private var sceneChild: Process?
   @Published var sourceInfo: SourceMediaInfo?
   @Published var sourceInfoFailure: String?
   @Published var sourceBatchSummary: String?
@@ -1045,6 +1265,10 @@ final class RestorationRunner: ObservableObject {
     }
   }
   @Published var defaultsStatus = "未保存"
+  /// Simple (recommended values, few controls) or detailed (every control). Chosen with `switchSettingsMode`.
+  @Published private(set) var settingsMode = MiohSettingsMode.stored()
+  /// The detailed settings set aside while simple mode runs on the recommended values.
+  private let detailedBackupKey = "mioh.detailedModeSettings.v1"
 
   @Published var tempDirectory = "/tmp"
   @Published var ffmpegTempDirectory = ""
@@ -1094,8 +1318,9 @@ final class RestorationRunner: ObservableObject {
 
   @Published var restorationModel: String
   @Published var customRestorationModel = ""
-  @Published var useMaxClipLength = false
-  @Published var maxClipLength = 180
+  @Published var sulphurRestorationPack = ""
+  @Published var useMaxClipLength = true
+  @Published var maxClipLength = 177
   @Published var useRestoreMaxFrames = false
   @Published var restoreMaxFrames = -1
   @Published var restoreTemporalOverlap = 8
@@ -1135,9 +1360,196 @@ final class RestorationRunner: ObservableObject {
   /// Clean frames carried into the next 33-frame LTX window (1 or 9).
   @Published var roiRefineContinuationFrames = 9
   /// ROI Refine denoising steps per 33-frame window (1...8; 2 is the measured default).
-  @Published var roiRefineSteps = 2
+  @Published var roiRefineSteps = 4
+  /// Sulphur 2 restoration window length in frames (33, 65, 89 or 121).
+  @Published var roiRefineWindowFrames = 121
+  /// Overlap the structure-guide pack's windows (hop `structureGuideWindowHop`) and average them every step.
+  @Published var roiRefineOverlapWindows = true
+  /// Structure-guide pack guidance; 1 / 1 / 0.7 is the Sulphur 2 restoration default.
+  @Published var roiRefineCFGScale = 1.0
+  @Published var roiRefineSTGScale = 1.0
+  @Published var roiRefineGuidanceRescale = 0.7
+  @Published var roiRefineOutputCorrections = false
+  @Published var roiRefineColourMatch = true
+  @Published var roiRefineTemporalNoiseCorrelation = 0.0
+  /// Start of the random noise ROI Refine draws from. The same value gives the same picture with the same settings.
+  @Published var roiRefineSeed = 42
+  @Published var roiRefineMemoryFirst = true
+  @Published var roiRefineMLXCacheMiB = 256
+  @Published var roiRefineRingCapacity = 8
+  @Published var roiRefineOverlapHop = 64
+  @Published var roiRefineAlignedVAE = true
+  @Published var roiRefinePruneTokens = true
+  @Published var roiRefineTensorOpsTile = "auto"
+  @Published var roiRefinePreserveRestoration = true
+  @Published var roiRefineMaximumNoiseSigma = 0.5
+  @Published var roiRefineDistillMinimumCrop = 512
+  /// "v1" or "v2": which ROI Distill model the ROI Refine layer uses.
+  @Published var roiDistillVersion = "v1"
+  /// How much of Distill's detail the ROI Refine layer adds (0 = none, 1 = all of it).
+  @Published var roiRefineDistillStrength = 0.5
   /// Cap ROI Refine at 384px and keep one continuation frame between LTX windows.
   @Published var roiRefineFastMode = false
+  private static let roiRefineSavedPresetsKey = "mioh.roiRefineSavedPresets"
+  /// Sorted by name. Stored apart from the defaults snapshot, so saving or resetting defaults leaves them alone.
+  @Published private(set) var roiRefineSavedPresets: [ROIRefineSavedPreset] = {
+    guard let data = UserDefaults.standard.data(forKey: RestorationRunner.roiRefineSavedPresetsKey),
+      let presets = try? JSONDecoder().decode([ROIRefineSavedPreset].self, from: data)
+    else { return [] }
+    return presets
+  }()
+
+  private var currentROIRefineSettings: ROIRefineSavedSettings {
+    ROIRefineSavedSettings(
+      roiRefineWindowSide: roiRefineWindowSide,
+      roiRefineSteps: roiRefineSteps,
+      roiRefineWindowFrames: roiRefineWindowFrames,
+      roiRefineOverlapWindows: roiRefineOverlapWindows,
+      roiRefineOverlapHop: roiRefineOverlapHop,
+      roiRefineContinuationFrames: roiRefineContinuationFrames,
+      useMaxClipLength: useMaxClipLength,
+      maxClipLength: maxClipLength,
+      roiRefineCFGScale: roiRefineCFGScale,
+      roiRefineSTGScale: roiRefineSTGScale,
+      roiRefineGuidanceRescale: roiRefineGuidanceRescale,
+      roiRefinePreserveRestoration: roiRefinePreserveRestoration,
+      roiRefineMaximumNoiseSigma: roiRefineMaximumNoiseSigma,
+      roiRefineOutputCorrections: roiRefineOutputCorrections,
+      roiRefineColourMatch: roiRefineColourMatch,
+      roiRefineTemporalNoiseCorrelation: roiRefineTemporalNoiseCorrelation,
+      roiRefineDistill: roiRefineDistill,
+      roiRefineDistillMinimumCrop: roiRefineDistillMinimumCrop,
+      roiDistillVersion: roiDistillVersion,
+      roiRefineDistillStrength: roiRefineDistillStrength,
+      swiftVRTemporalFilter: swiftVRTemporalFilter,
+      swiftVRStabilizationRadius: swiftVRStabilizationRadius,
+      swiftVRFrameSmoothing: swiftVRFrameSmoothing,
+      roiEnhancerStrength: roiEnhancerStrength
+    )
+  }
+
+  private func applyROIRefine(_ settings: ROIRefineSavedSettings) {
+    roiRefineWindowSide = settings.roiRefineWindowSide
+    roiRefineSteps = settings.roiRefineSteps
+    roiRefineWindowFrames = settings.roiRefineWindowFrames
+    roiRefineOverlapWindows = settings.roiRefineOverlapWindows
+    roiRefineOverlapHop = settings.roiRefineOverlapHop
+    roiRefineContinuationFrames = settings.roiRefineContinuationFrames
+    useMaxClipLength = settings.useMaxClipLength
+    maxClipLength = settings.maxClipLength
+    roiRefineCFGScale = settings.roiRefineCFGScale
+    roiRefineSTGScale = settings.roiRefineSTGScale
+    roiRefineGuidanceRescale = settings.roiRefineGuidanceRescale
+    roiRefinePreserveRestoration = settings.roiRefinePreserveRestoration
+    roiRefineMaximumNoiseSigma = settings.roiRefineMaximumNoiseSigma
+    roiRefineOutputCorrections = settings.roiRefineOutputCorrections
+    roiRefineColourMatch = settings.roiRefineColourMatch
+    roiRefineTemporalNoiseCorrelation = settings.roiRefineTemporalNoiseCorrelation
+    roiRefineDistill = settings.roiRefineDistill
+    roiRefineDistillMinimumCrop = settings.roiRefineDistillMinimumCrop
+    roiDistillVersion = ["v1", "v2", "v3"].contains(settings.roiDistillVersion ?? "v1") ? (settings.roiDistillVersion ?? "v1") : "v1"
+    roiRefineDistillStrength = min(max(settings.roiRefineDistillStrength ?? 0.5, 0), 1)
+    swiftVRTemporalFilter = settings.swiftVRTemporalFilter
+    swiftVRStabilizationRadius = settings.swiftVRStabilizationRadius
+    swiftVRFrameSmoothing = settings.swiftVRFrameSmoothing
+    roiEnhancerStrength = settings.roiEnhancerStrength
+  }
+
+  /// The saved preset the current settings match (nil: none). Setting a name applies that preset.
+  var roiRefineSavedPresetName: String? {
+    get { roiRefineSavedPresets.first { $0.settings == currentROIRefineSettings }?.name }
+    set {
+      guard let preset = roiRefineSavedPresets.first(where: { $0.name == newValue }) else { return }
+      applyROIRefine(preset.settings)
+    }
+  }
+
+  /// Saves the current values under `name`, replacing a preset of the same name.
+  func saveROIRefinePreset(named name: String) {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    roiRefineSavedPresets.removeAll { $0.name == trimmed }
+    roiRefineSavedPresets.append(ROIRefineSavedPreset(name: trimmed, settings: currentROIRefineSettings))
+    roiRefineSavedPresets.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    persistROIRefineSavedPresets()
+  }
+
+  func deleteROIRefinePreset(named name: String) {
+    roiRefineSavedPresets.removeAll { $0.name == name }
+    persistROIRefineSavedPresets()
+  }
+
+  private func persistROIRefineSavedPresets() {
+    guard let data = try? JSONEncoder().encode(roiRefineSavedPresets) else { return }
+    UserDefaults.standard.set(data, forKey: Self.roiRefineSavedPresetsKey)
+  }
+
+  /// The step counts of the pack in use, so a step count it has no schedule for cannot be chosen.
+  var roiRefineStepRange: ClosedRange<Int> {
+    let pack = isIntegratedPackRestoration(restorationModel) ? sulphurRestorationPack : roiEnhancerModel
+    return miohROIRefineStepRange(packPath: pack)
+  }
+
+  /// What the pack in use recommends (the "presets" of its manifest): step count and guidance, nothing else.
+  var roiRefinePackPresets: [ROIRefinePackPreset] {
+    let pack = isIntegratedPackRestoration(restorationModel) ? sulphurRestorationPack : roiEnhancerModel
+    return ROIRefinePackPresets.load(packPath: pack, stepRange: miohROIRefineStepRange(packPath: pack))
+  }
+
+  /// The recommendation the current steps and guidance match (nil: custom). Setting a name applies its four values
+  /// and nothing else; the window, the corrections and the saved settings stay as they are.
+  var roiRefinePackPresetName: String? {
+    get {
+      roiRefinePackPresets.first {
+        ROIRefinePackPresets.matches(
+          $0, steps: roiRefineSteps, cfg: roiRefineCFGScale, stg: roiRefineSTGScale, rescale: roiRefineGuidanceRescale)
+      }?.name
+    }
+    set {
+      guard let preset = roiRefinePackPresets.first(where: { $0.name == newValue }) else { return }
+      roiRefineSteps = preset.steps
+      roiRefineCFGScale = preset.cfg
+      roiRefineSTGScale = preset.stg
+      roiRefineGuidanceRescale = preset.rescale
+      appendLog("パックのおすすめ「\(preset.name)」を適用: ステップ \(preset.steps)、CFG \(preset.cfg)、STG \(preset.stg)、補正 \(preset.rescale)\n")
+    }
+  }
+
+  /// A preset or a saved setting can ask for a count the pack lacks, which would leave every scene unrefined.
+  private func supportedROIRefineSteps(packPath: String?) -> Int {
+    guard let packPath else { return roiRefineSteps }
+    let range = miohROIRefineStepRange(packPath: packPath)
+    let steps = min(max(roiRefineSteps, range.lowerBound), range.upperBound)
+    if steps != roiRefineSteps {
+      appendLog("生成ステップ数 \(roiRefineSteps) はこのパックにないため \(steps) で処理します\n")
+    }
+    return steps
+  }
+
+  /// The quality level the current settings match (nil: custom). Setting a level writes its values to the same
+  /// individual settings the controls below edit, so they stay editable afterwards.
+  var roiRefineQualityLevel: Int? {
+    get {
+      ROIRefineQualityPreset.all.first {
+        $0.side == roiRefineWindowSide && $0.steps == roiRefineSteps && $0.window == roiRefineWindowFrames
+          && $0.overlap == roiRefineOverlapWindows && $0.hop == roiRefineOverlapHop
+          && $0.continuation == roiRefineContinuationFrames
+          && useMaxClipLength && $0.clip == maxClipLength && !useRestoreMaxFrames
+      }?.level
+    }
+    set {
+      guard let preset = ROIRefineQualityPreset.all.first(where: { $0.level == newValue }) else { return }
+      roiRefineWindowSide = preset.side
+      roiRefineSteps = preset.steps
+      roiRefineWindowFrames = preset.window
+      roiRefineOverlapWindows = preset.overlap
+      roiRefineOverlapHop = preset.hop
+      roiRefineContinuationFrames = preset.continuation
+      useMaxClipLength = true
+      maxClipLength = preset.clip
+      useRestoreMaxFrames = false
+    }
+  }
 
   @Published var detectionModel: String
   @Published var customDetectionModel = ""
@@ -1260,7 +1672,25 @@ final class RestorationRunner: ObservableObject {
       return .nativeUnsupported
     }
     guard let resources = try? resourceDirectory() else { return .notInstalled }
+    if model == mosaicOnlyRestorationModel {
+      // no BasicVSR++ asset is needed; the pack must be a structure-guide pack without control maps
+      guard let pack = structureGuideRestorationPack(path: sulphurRestorationPack),
+        !packHasMapInjection(pack)
+      else { return .notInstalled }
+      return .available
+    }
     guard model.contains("coreai") else { return .nativeUnsupported }
+    if model == sulphurStructureGuideRestorationModel {
+      guard structureGuideRestorationPack(path: sulphurRestorationPack) != nil,
+        let basic = nativeRestorationAsset(
+          resources: resources,
+          model: "basicvsrpp-v1.2-coreai-variable"
+        )
+      else { return .notInstalled }
+      let basicRunner = resources.appendingPathComponent("bin/\(basic.runnerName)")
+      return FileManager.default.isExecutableFile(atPath: basicRunner.path)
+        ? .available : .notInstalled
+    }
     guard let asset = nativeRestorationAsset(resources: resources, model: model)
     else { return .notInstalled }
     let executable = resources.appendingPathComponent("bin/\(asset.runnerName)")
@@ -1391,6 +1821,8 @@ final class RestorationRunner: ObservableObject {
   }
   private let knownROIEnhancerModelNames: Set<String> = [
     "roi-distill-x2-coreml",
+    "roi-distill-v2-x2-coreml",
+    "roi-distill-v3-x2-coreml",
   ]
 
   var roiEnhancerModelOptions: [ROIEnhancerModelOption] {
@@ -1415,6 +1847,16 @@ final class RestorationRunner: ObservableObject {
         ROIEnhancerModelOption(
           name: "roi-distill-x2-coreml",
           label: "ROI Distill 12ブロック（step 19000）— Core ML / ANE（2x）",
+          scale: 2
+        ),
+        ROIEnhancerModelOption(
+          name: "roi-distill-v2-x2-coreml",
+          label: "ROI Distill v2 12ブロック（ランダム切り出し・SwiftVR教師、step 20000）— Core ML / ANE（2x）",
+          scale: 2
+        ),
+        ROIEnhancerModelOption(
+          name: "roi-distill-v3-x2-coreml",
+          label: "ROI Distill v3 48x12（本物の4K教師、step 20000）— Core ML / ANE（2x）",
           scale: 2
         ),
       ]
@@ -1445,7 +1887,7 @@ final class RestorationRunner: ObservableObject {
   }
 
   var canStart: Bool {
-    inputURL != nil && outputURL != nil && !isRunning
+    inputURL != nil && outputURL != nil && !isRunning && (!sceneMode || !scenes.isEmpty)
   }
 
   func chooseOutput() {
@@ -1485,6 +1927,71 @@ final class RestorationRunner: ObservableObject {
     roiEnhancerModel = path
     applyROIEnhancerScale(forCustomPath: path)
     rememberROIEnhancerModel()
+  }
+
+  func chooseSulphurRestorationPack() {
+    let panel = NSOpenPanel()
+    panel.title = "Sulphur 2 構造ガイド復元パックを選択"
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    if sulphurRestorationPack.hasPrefix("/") {
+      panel.directoryURL = URL(fileURLWithPath: sulphurRestorationPack).deletingLastPathComponent()
+    }
+    guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+    sulphurRestorationPack = path
+  }
+
+  /// The longest clip the chosen restoration model can take (see miohMosaicOnlyMaximumClipFrames).
+  var maximumClipFrames: Int { maximumClipFrames(for: restorationModel) }
+
+  private func maximumClipFrames(for restorationModel: String) -> Int {
+    restorationModel == mosaicOnlyRestorationModel ? miohMosaicOnlyMaximumClipFrames : miohMaximumClipFrames
+  }
+
+  /// The clip length used when no maximum is specified.
+  var defaultClipFrames: Int { defaultClipFrames(for: restorationModel) }
+
+  private func defaultClipFrames(for restorationModel: String) -> Int {
+    restorationModel == mosaicOnlyRestorationModel ? miohMosaicOnlyDefaultClipFrames : miohMaximumClipFrames
+  }
+
+  /// The shape the mosaic-only pack was trained on: 121-frame windows, clips 121 frames long and 88 frames apart.
+  /// Chosen with the model, and available as a button for a setup that was changed or restored from before.
+  func applyMosaicOnlyTrainedShape() {
+    useMaxClipLength = true
+    useRestoreMaxFrames = false
+    maxClipLength = miohMosaicOnlyDefaultClipFrames
+    restoreTemporalOverlap = miohMosaicOnlyTemporalOverlap
+    roiRefineWindowFrames = 121
+    roiRefineOverlapWindows = true
+    roiRefineOverlapHop = miohMosaicOnlyWindowHop
+  }
+
+  func selectRestorationModel(_ model: String) {
+    restorationModel = model
+    if model == mosaicOnlyRestorationModel {
+      applyMosaicOnlyTrainedShape()
+    } else {
+      maxClipLength = min(maxClipLength, miohMaximumClipFrames)
+      if restoreTemporalOverlap == miohMosaicOnlyTemporalOverlap { restoreTemporalOverlap = 8 }
+      if roiRefineOverlapHop == miohMosaicOnlyWindowHop { roiRefineOverlapHop = 64 }
+    }
+    // The integrated Sulphur route already owns the post-BasicVSR++ generation stage.
+    // Silently stacking another enhancer would redraw the same ROI twice.
+    if isIntegratedPackRestoration(model) {
+      selectROIEnhancer("none")
+      // This LoRA was trained at 512 px. Inheriting ROI Refine's 384 px fast
+      // preset makes the integrated restoration look defocused on first use.
+      roiRefineFastMode = false
+      roiRefineSteps = 4
+      roiRefineContinuationFrames = 9
+      // Preserve the generated high-frequency detail.  The legacy ROI Refine
+      // defaults deliberately trade texture for stability, but that makes this
+      // restoration model look soft even when its output is sharp.
+      swiftVRTemporalFilter = 0
+      swiftVRStabilizationRadius = 1
+    }
   }
 
   private func applyROIEnhancerScale(forCustomPath path: String) {
@@ -1550,12 +2057,186 @@ final class RestorationRunner: ObservableObject {
     rememberROIEnhancerModel()
   }
 
+  private func currentSceneSource() throws -> MiohSceneSource {
+    guard let inputURL, sourceDurationSeconds > 0 else {
+      throw RunnerError.missingValue("シーンを検出する動画")
+    }
+    return try MiohSceneSource(inputURL, start: normalizedRangeStartSeconds, end: normalizedRangeEndSeconds)
+  }
+
+  func scanScenes() {
+    guard !isRunning else { return }
+    runSceneOperation("シーンを検出中") {
+      let source = try self.currentSceneSource()
+      let ffmpeg = try self.resourceDirectory().appendingPathComponent("bin/ffmpeg")
+      let work = try self.newSceneDirectory()
+      defer { try? FileManager.default.removeItem(at: work) }
+      let process = Process()
+      process.executableURL = ffmpeg
+      process.arguments = MiohSceneScan.arguments(source)
+      let report = work.appendingPathComponent("frames.txt")
+      try await self.runSceneChild(process, in: work, stdout: report)
+      var scenes = try await MiohSceneScan.scenes(report: report, source: source,
+        model: self.restorationModel, pack: self.sulphurRestorationPack,
+        threshold: self.sceneThreshold, minimumFrames: self.sceneMinimumFrames)
+      guard try self.currentSceneSource() == source else { throw CancellationError() }
+      if self.scannedSource == source {
+        let old = Dictionary(uniqueKeysWithValues: self.scenes.map { ($0.start, $0) })
+        for i in scenes.indices {
+          if let existing = old[scenes[i].start], existing.end == scenes[i].end {
+            scenes[i].model = existing.model
+            scenes[i].pack = existing.pack
+          }
+        }
+      }
+      self.scannedSource = source
+      self.scenes = scenes
+      self.status = "シーンを\(scenes.count)個検出しました"
+    }
+  }
+
+  private func newSceneDirectory() throws -> URL {
+    let base = tempDirectory.isEmpty ? FileManager.default.temporaryDirectory : URL(fileURLWithPath: tempDirectory)
+    let directory = base.appendingPathComponent("mioh-scenes-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+  }
+
+  private func runSceneOperation(_ title: String, body: @escaping @MainActor () async throws -> Void) {
+    status = title
+    progress = 0
+    isRunning = true
+    sceneTask = Task {
+      defer { sceneTask = nil; sceneChild = nil; isRunning = false }
+      do { try await body() }
+      catch {
+        status = Task.isCancelled || error is CancellationError ? "停止" : "エラー"
+        appendLog("\(status)　\(error.localizedDescription)\n")
+      }
+    }
+  }
+
+  /// Use files so verbose diagnostics and the per-frame scan never block on a full pipe.
+  private func runSceneChild(_ child: Process, in directory: URL, stdout: URL? = nil) async throws {
+    try Task.checkCancellation()
+    let log = directory.appendingPathComponent("scene-process.log")
+    try Data().write(to: log)
+    let errors = try FileHandle(forWritingTo: log)
+    defer { try? errors.close() }
+    child.standardError = errors
+    var output: FileHandle?
+    if let stdout {
+      try Data().write(to: stdout)
+      output = try FileHandle(forWritingTo: stdout)
+    }
+    defer { try? output?.close() }
+    child.standardOutput = output ?? errors
+    let result = RemoteClusterProcessResult()
+    child.terminationHandler = { result.finish($0.terminationStatus) }
+    sceneChild = child
+    defer { sceneChild = nil }
+    try child.run()
+    let code = await result.value()
+    try Task.checkCancellation()
+    guard code == 0 else {
+      let handle = try FileHandle(forReadingFrom: log)
+      defer { try? handle.close() }
+      let size = try handle.seekToEnd()
+      try handle.seek(toOffset: size > 4000 ? size - 4000 : 0)
+      let detail = String(decoding: try handle.readToEnd() ?? Data(), as: UTF8.self)
+      throw RunnerError.unsupportedFeature("\(status)に失敗しました（\(code)）\n\(detail)")
+    }
+  }
+
+  private func startSceneExport(resources: URL, input: URL, output: URL) throws {
+    let source = try currentSceneSource()
+    guard source == scannedSource, !scenes.isEmpty else {
+      throw RunnerError.unsupportedFeature("現在の入力と処理範囲でシーンを検出してください")
+    }
+    let fm = FileManager.default
+    let replace = overwrite || output.standardizedFileURL == confirmedReplaceOutput
+    let sourceValues = try input.resourceValues(forKeys: [.fileResourceIdentifierKey])
+    let destinationValues = try? output.resourceValues(forKeys: [.fileResourceIdentifierKey])
+    guard input.resolvingSymlinksInPath().standardizedFileURL != output.resolvingSymlinksInPath().standardizedFileURL,
+      !(sourceValues.fileResourceIdentifier?.isEqual(destinationValues?.fileResourceIdentifier) ?? false)
+    else { throw RunnerError.unsupportedFeature("元動画と異なる出力先を選んでください") }
+    guard replace || !fm.fileExists(atPath: output.path) else {
+      throw RunnerError.unsupportedFeature("出力ファイルが存在します　\(output.path)")
+    }
+    guard !exportDetectionMasks else {
+      throw RunnerError.unsupportedFeature("シーン別復元では検出マスクJSONの一括保存に未対応です。検出設定でオフにしてください")
+    }
+    for scene in scenes where scene.model != MiohRestorationScene.original {
+      guard nativeRestorationAsset(resources: resources, model: scene.model) != nil else {
+        throw RunnerError.missingResource(restorationModelLabel(scene.model))
+      }
+      if isIntegratedPackRestoration(scene.model) {
+        guard let pack = structureGuideRestorationPack(path: scene.pack),
+          scene.model != mosaicOnlyRestorationModel || !packHasMapInjection(pack)
+        else {
+          throw RunnerError.unsupportedFeature("\(MiohVideoRangeSelector.timecode(Double(scene.start) / 1e9)) のシーンに対応するSulphurパックを選んでください")
+        }
+      }
+    }
+    let assignments = scenes
+    let fullRange = !usesPartialVideoRange
+    let fastStart = mp4FastStart
+    runSceneOperation("シーン別復元を準備中") {
+      let work = try self.newSceneDirectory()
+      defer { try? fm.removeItem(at: work) }
+      var paths = [String]()
+      for (index, scene) in assignments.enumerated() {
+        try Task.checkCancellation()
+        let name = scene.model == MiohRestorationScene.original ? "復元しない" : restorationModelLabel(scene.model)
+        self.status = "シーン \(index + 1)/\(assignments.count)　\(name)"
+        self.appendLog("\(self.status)　\(scene.frames)フレーム\n")
+        let part = work.appendingPathComponent("scene-\(index).mp4")
+        defer { self.cleanupNativeExportArtifacts() }
+        let native = try self.makeNativeExportTask(resources: resources, input: input, output: part, scene: scene)
+        try await self.runSceneChild(native.process, in: work)
+        if fm.fileExists(atPath: part.path) { paths.append(part.path) }
+        self.progress = Double(index + 1) / Double(assignments.count + 1)
+      }
+      let manifest = work.appendingPathComponent("scenes.json")
+      try JSONEncoder().encode(paths).write(to: manifest)
+      self.status = "シーンと元音声を結合中"
+      try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+      let staging = output.deletingLastPathComponent().appendingPathComponent(".mioh-\(UUID().uuidString)", isDirectory: true)
+      try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+      defer { try? fm.removeItem(at: staging) }
+      let joined = staging.appendingPathComponent(output.lastPathComponent)
+      let child = Process()
+      child.executableURL = resources.appendingPathComponent("bin/mioh-native-coreai-preview")
+      child.arguments = ["--join-scenes", manifest.path, input.path, joined.path,
+        resources.appendingPathComponent("bin/ffmpeg").path, fastStart ? "1" : "0",
+        fullRange ? "" : String(source.start), fullRange ? "" : String(source.end)]
+      try await self.runSceneChild(child, in: work)
+      guard try self.currentSceneSource() == source else {
+        throw RunnerError.unsupportedFeature("処理中に入力または処理範囲が変更されました")
+      }
+      if replace && fm.fileExists(atPath: output.path) {
+        _ = try fm.replaceItemAt(output, withItemAt: joined)
+      } else {
+        try fm.moveItem(at: joined, to: output)
+      }
+      self.progress = 1
+      self.status = "完了"
+      self.appendLog("シーン別復元完了　\(output.path)\n")
+    }
+  }
+
   func start() {
+    guard !isRunning else { return }
     defer { confirmedReplaceOutput = nil }
     guard let inputURL, let outputURL else { return }
     do {
       normalizeModelSelections()
       let resources = try resourceDirectory()
+      if sceneMode {
+        try startSceneExport(resources: resources, input: inputURL,
+          output: resolvedOutputFile(input: inputURL, selectedOutput: outputURL))
+        return
+      }
       resetNativeExportBatchState()
       let plan = try MacNativeExportBatchPlanner.plan(
         input: inputURL,
@@ -1803,6 +2484,15 @@ final class RestorationRunner: ObservableObject {
   }
 
   func stop() {
+    if let sceneTask {
+      sceneTask.cancel()
+      if let child = sceneChild, child.isRunning {
+        if child.executableURL?.lastPathComponent == "mioh-native-coreai-preview" { terminateNativeProcessGroup(child) }
+        else { child.terminate() }
+      }
+      status = "停止中"
+      return
+    }
     if nativeExportBatchActive {
       nativeExportBatchStopRequested = true
       nativeExportBatchPending.removeAll()
@@ -1813,13 +2503,94 @@ final class RestorationRunner: ObservableObject {
       self.processInput = nil
       try? processInput.fileHandleForWriting.close()
     }
+    let usesResidentLTX = isIntegratedPackRestoration(restorationModel)
+      || roiEnhancer == "roi-refine"
+    if runningNativeExport, usesResidentLTX, let process {
+      terminateNativeProcessGroup(process)
     // A SwiftVR export stops between DiT groups once its control reader sees
     // the stop command, finishing the current scene without SwiftVR; an
     // interrupt would end it in the middle of Core ML inference instead.
-    if roiEnhancer != "swiftvr" || !runningNativeExport {
+    } else if roiEnhancer != "swiftvr" || !runningNativeExport {
       process?.interrupt()
     }
     status = "停止中"
+  }
+
+  /// NativePreviewPipeline makes itself a process-group leader before it
+  /// starts FFmpeg, BasicVSR++ and LTX.  ROI Refine may be blocked waiting for
+  /// a long LTX request when the user presses Stop, so the JSON stop command
+  /// alone cannot promptly reach its defers. Retire the group instead of only
+  /// interrupting the Swift launcher, which would leave `ltx-video` orphaned.
+  private func terminateNativeProcessGroup(_ process: Process) {
+    let processIdentifier = process.processIdentifier
+    guard processIdentifier > 0 else {
+      if process.isRunning { process.terminate() }
+      return
+    }
+    // Foundation's Process gives some children (notably the resident LTX
+    // server) their own process group.  Capture the tree before terminating
+    // the native launcher: after its parent exits those children are adopted
+    // by launchd and can no longer be found by walking from the launcher PID.
+    let descendants = Self.descendantProcessIdentifiers(of: processIdentifier)
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) {
+      Self.signalNativeProcessTree(
+        root: processIdentifier,
+        descendants: descendants,
+        signal: SIGTERM
+      )
+      if kill(-processIdentifier, SIGTERM) != 0, process.isRunning {
+        process.terminate()
+      }
+      DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+        Self.signalNativeProcessTree(
+          root: processIdentifier,
+          descendants: descendants,
+          signal: SIGKILL
+        )
+        if kill(-processIdentifier, 0) == 0 || errno == EPERM {
+          _ = kill(-processIdentifier, SIGKILL)
+        }
+        if process.isRunning { _ = kill(processIdentifier, SIGKILL) }
+      }
+    }
+  }
+
+  nonisolated private static func descendantProcessIdentifiers(of root: pid_t) -> [pid_t] {
+    var descendants: [pid_t] = []
+    var pending = [root]
+    var seen = Set<pid_t>([root])
+    while let parent = pending.popLast() {
+      let capacity = max(1, Int(proc_listchildpids(parent, nil, 0)))
+      var children = [pid_t](repeating: 0, count: capacity)
+      let count = children.withUnsafeMutableBytes { bytes in
+        proc_listchildpids(parent, bytes.baseAddress, Int32(bytes.count))
+      }
+      guard count > 0 else { continue }
+      for child in children.prefix(Int(count)) where child > 0 && seen.insert(child).inserted {
+        descendants.append(child)
+        pending.append(child)
+      }
+    }
+    return descendants
+  }
+
+  nonisolated private static func signalNativeProcessTree(
+    root: pid_t,
+    descendants: [pid_t],
+    signal: Int32
+  ) {
+    var signalledGroups = Set<pid_t>()
+    let rootGroup = getpgid(root)
+    if rootGroup > 0 { signalledGroups.insert(rootGroup) }
+    // Children first: the native launcher must stay alive until every
+    // independently grouped server/worker has received the signal.
+    for processIdentifier in descendants.reversed() {
+      let group = getpgid(processIdentifier)
+      if group > 0, signalledGroups.insert(group).inserted {
+        _ = kill(-group, signal)
+      }
+      _ = kill(processIdentifier, signal)
+    }
   }
 
   private func resumableNativeExport(
@@ -1880,12 +2651,17 @@ final class RestorationRunner: ObservableObject {
   private func makeNativeExportTask(
     resources: URL,
     input: URL,
-    output: URL
+    output: URL,
+    scene: MiohRestorationScene? = nil
   ) throws -> (
     process: Process,
     output: Pipe,
     configuration: NativeExportConfiguration
   ) {
+    let restorationModel = scene?.model ?? self.restorationModel
+    let skip = restorationModel == MiohRestorationScene.original
+    let detectionModel = skip ? MiohRestorationScene.original : self.detectionModel
+    let sulphurRestorationPack = scene?.pack ?? self.sulphurRestorationPack
     guard capabilities.supportsCoreAI else {
       throw RunnerError.unsupportedFeature(
         "Swiftネイティブ書き出しにはmacOS 27以降が必要です"
@@ -1896,7 +2672,9 @@ final class RestorationRunner: ObservableObject {
       "basicvsrpp-v1.2-coreai-t36",
       "basicvsrpp-v1.2-coreai-t90",
       "basicvsrpp-v1.2-coreai-variable",
-    ].contains(restorationModel)
+      sulphurStructureGuideRestorationModel,
+      mosaicOnlyRestorationModel,
+    ].contains(restorationModel) || skip
     else {
       throw RunnerError.unsupportedFeature(
         "Swiftネイティブ書き出しに未対応の復元モデルです: \(restorationModel)"
@@ -1956,8 +2734,25 @@ final class RestorationRunner: ObservableObject {
         "Swift native restoration model: \(restorationModel)"
       )
     }
+    let usesSulphurRestoration = isIntegratedPackRestoration(restorationModel)
+    // A structure-guide pack gets the same window length and guidance whether it runs as the
+    // Sulphur 2 restoration model or is picked as the ROI Refine pack.
+    let structureGuidePack: String? = usesSulphurRestoration
+      ? sulphurRestorationPack : (roiRefinePackIsStructureGuide ? roiEnhancerModel : nil)
     let nativeEnhancer: (url: URL, scale: Int)?
-    if roiEnhancer != "none", roiEnhancerStrength > 0 {
+    if usesSulphurRestoration {
+      guard let pack = structureGuideRestorationPack(path: sulphurRestorationPack) else {
+        throw RunnerError.missingResource(
+          "Sulphur 2 structure-guide restoration pack"
+        )
+      }
+      if restorationModel == mosaicOnlyRestorationModel, packHasMapInjection(pack) {
+        throw RunnerError.unsupportedFeature(
+          "このパックはBasicVSR++の復元からマップを作るため、BasicVSRなしの復元モデルでは使えません。マップなしのパックを選んでください。"
+        )
+      }
+      nativeEnhancer = (pack, 2)
+    } else if !skip, roiEnhancer != "none", roiEnhancerStrength > 0 {
       guard let resolved = nativeROIEnhancerAsset(
         resources: resources,
         model: roiEnhancerModel,
@@ -1971,10 +2766,13 @@ final class RestorationRunner: ObservableObject {
     } else {
       nativeEnhancer = nil
     }
+    let usesPassthroughRestoration = restoration.runnerName == passthroughRestorationRunner
     let restorationRunner = resources.appendingPathComponent(
       "bin/\(restoration.runnerName)"
     )
-    guard FileManager.default.isExecutableFile(
+    let restorationRunnerPath = usesPassthroughRestoration
+      ? passthroughRestorationRunner : restorationRunner.path
+    guard usesPassthroughRestoration || FileManager.default.isExecutableFile(
       atPath: restorationRunner.path
     ) else {
       throw RunnerError.missingResource(
@@ -2020,22 +2818,23 @@ final class RestorationRunner: ObservableObject {
     nativeExportDirectoryURL = exportDirectory
     nativeExportFFmpegDirectoryURL = ffmpegWorkDirectory
     nativeExportMiohDirectoryURL = miohWorkDirectory
+    let clipFrameLimit = maximumClipFrames(for: restorationModel)
     var requestedClipFrames = min(
-      miohMaximumClipFrames,
+      clipFrameLimit,
       useMaxClipLength
         ? max(1, maxClipLength)
-        : (restoration.fixedFrameCount ?? miohMaximumClipFrames)
+        : (restoration.fixedFrameCount ?? defaultClipFrames(for: restorationModel))
     )
     if useRestoreMaxFrames, restoreMaxFrames > 0 {
       requestedClipFrames = min(
         requestedClipFrames,
-        min(miohMaximumClipFrames, restoreMaxFrames)
+        min(clipFrameLimit, restoreMaxFrames)
       )
     }
     let clipFrames = min(
       min(
         restoration.fixedFrameCount ?? requestedClipFrames,
-        miohMaximumClipFrames
+        clipFrameLimit
       ),
       requestedClipFrames
     )
@@ -2044,20 +2843,20 @@ final class RestorationRunner: ObservableObject {
       max(0, clipFrames - 1)
     )
     let splitMode = noSplit ? "none" : (useSegmentCount ? "count" : "duration")
-    let selectedCoreStartNanoseconds: Int64? = usesPartialVideoRange
-      ? Int64((normalizedRangeStartSeconds * 1_000_000_000).rounded()) : nil
-    let selectedCoreEndNanoseconds: Int64? = usesPartialVideoRange
-      ? Int64((normalizedRangeEndSeconds * 1_000_000_000).rounded()) : nil
+    let selectedCoreStartNanoseconds: Int64? = scene?.start ?? (usesPartialVideoRange
+      ? Int64((normalizedRangeStartSeconds * 1_000_000_000).rounded()) : nil)
+    let selectedCoreEndNanoseconds: Int64? = scene?.end ?? (usesPartialVideoRange
+      ? Int64((normalizedRangeEndSeconds * 1_000_000_000).rounded()) : nil)
     // Decode a small lead-in so temporal restoration reaches the selected
     // first frame with real preceding context. Only the exact half-open core
-    // range is emitted and muxed.
+    // range is emitted and muxed. Scene exports discard the lead-in before model inference.
     let selectedDecodeStartNanoseconds = selectedCoreStartNanoseconds.map {
       max(0, $0 - 500_000_000)
     } ?? 0
     // ROI Refine owns one resident LTX server and serializes every scene on it.
     // Extra restoration lanes cannot run a second LTX request, but retain another
     // full batch and compete for Core AI/GPU memory.
-    let effectiveNativeParallelWorkers = roiEnhancer == "roi-refine"
+    let effectiveNativeParallelWorkers = (usesSulphurRestoration || roiEnhancer == "roi-refine") && roiRefineMemoryFirst
       ? 1 : min(max(nativeParallelWorkers, 1), 10)
     var configuration = NativeExportConfiguration(
       input: input.path,
@@ -2077,12 +2876,14 @@ final class RestorationRunner: ObservableObject {
       detectionMaxDet: detection.maxDetections,
       detectionComputeUnits: detection.computeUnits,
       restorationModels: restoration.url.path,
-      restorationRunner: restorationRunner.path,
+      restorationRunner: restorationRunnerPath,
       restorationFrameCount: restoration.fixedFrameCount,
       startNanoseconds: selectedDecodeStartNanoseconds,
       decodeEndNanoseconds: selectedCoreEndNanoseconds,
       outputCoreStartNanoseconds: selectedCoreStartNanoseconds,
       outputCoreEndNanoseconds: selectedCoreEndNanoseconds,
+      sceneFrames: scene?.frames,
+      scenePreviousPTS: scene?.previousPTS,
       workerMode: false,
       jobID: nil,
       attemptID: nil,
@@ -2090,9 +2891,9 @@ final class RestorationRunner: ObservableObject {
       splitMode: splitMode,
       segmentCount: max(1, segmentCount),
       segmentSeconds: Double(max(10, segmentDuration)),
-      temporalBatchFrames: clipFrames,
-      temporalOverlap: overlap,
-      ringCapacity: max(clipFrames + overlap + 8, 32),
+      temporalBatchFrames: skip ? 8 : clipFrames,
+      temporalOverlap: skip ? 0 : overlap,
+      ringCapacity: skip ? 32 : max(clipFrames + overlap + 8, 32),
       nativeParallelWorkers: effectiveNativeParallelWorkers,
       decoderBackend: decoderBackend,
       detailedDiagnostics: detailedDiagnostics,
@@ -2108,30 +2909,54 @@ final class RestorationRunner: ObservableObject {
       smoothStrength: Float(smoothStrength),
       effectUpscale: effectUpscale,
       roiEnhancerModel: nativeEnhancer?.url.path,
-      roiEnhancerStrength: nativeEnhancer == nil ? 0 : Float(roiEnhancerStrength),
+      roiEnhancerStrength: nativeEnhancer == nil ? 0 : (usesSulphurRestoration ? 1 : Float(roiEnhancerStrength)),
       roiEnhancerScale: nativeEnhancer?.scale ?? max(1, roiEnhancerScale),
       roiExpertMode: roiExpertMode,
-      swiftVRTemporalFilter: roiEnhancer != "none"
+      swiftVRTemporalFilter: usesSulphurRestoration || roiEnhancer != "none"
         ? Float(min(max(swiftVRTemporalFilter, 0), 1)) : nil,
-      swiftVRStabilizationRadius: roiEnhancer == "swiftvr" || roiEnhancer == "roi-refine"
+      swiftVRStabilizationRadius: usesSulphurRestoration || roiEnhancer == "swiftvr" || roiEnhancer == "roi-refine"
         ? min(max(swiftVRStabilizationRadius, 1), 8) : nil,
-      swiftVRFrameSmoothing: roiEnhancerSupportsFrameSmoothing
+      swiftVRFrameSmoothing: usesSulphurRestoration || roiEnhancerSupportsFrameSmoothing
         ? min(max(swiftVRFrameSmoothing, 0), 30) : nil,
-      roiRefineDistillModel: roiEnhancer == "roi-refine" && roiRefineDistill
-        ? existingPath(resources.appendingPathComponent("models/roi-distill-x2.mlmodelc")) : nil,
-      roiRefineDistillMinimumCrop: roiEnhancer == "roi-refine" && roiRefineDistill ? 512 : nil,
-      roiRefineMaximumWindowSide: roiEnhancer == "roi-refine"
-        ? (roiRefineFastMode ? 384 : roiRefineWindowSide) : nil,
-      roiRefineConditionFrames: roiEnhancer == "roi-refine"
-        ? (roiRefineFastMode ? 1 : roiRefineContinuationFrames) : nil,
-      roiRefineSteps: roiEnhancer == "roi-refine" ? roiRefineSteps : nil,
+      roiRefineDistillModel: !usesSulphurRestoration && roiEnhancer == "roi-refine" && roiRefineDistill
+        ? existingPath(resources.appendingPathComponent(
+            roiDistillVersion == "v3" ? "models/roi-distill-v3-x2.mlmodelc"
+              : roiDistillVersion == "v2" ? "models/roi-distill-v2-x2.mlmodelc" : "models/roi-distill-x2.mlmodelc")) : nil,
+      roiRefineDistillMinimumCrop: !usesSulphurRestoration && roiEnhancer == "roi-refine" && roiRefineDistill ? roiRefineDistillMinimumCrop : nil,
+      roiRefineDistillStrength: !usesSulphurRestoration && roiEnhancer == "roi-refine" && roiRefineDistill
+        ? Float(min(max(roiRefineDistillStrength, 0), 1)) : nil,
+      roiRefineMaximumWindowSide: usesSulphurRestoration || roiEnhancer == "roi-refine"
+        ? roiRefineWindowSide : nil,
+      roiRefineConditionFrames: usesSulphurRestoration || roiEnhancer == "roi-refine"
+        ? roiRefineContinuationFrames : nil,
+      roiRefineSteps: usesSulphurRestoration || roiEnhancer == "roi-refine"
+        ? supportedROIRefineSteps(packPath: nativeEnhancer?.url.path) : nil,
+      roiRefineWindowFrames: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineWindowFrames : nil,
+      roiRefineWindowHop: (usesSulphurRestoration || roiEnhancer == "roi-refine") && roiRefineOverlapWindows
+        ? (roiRefineOverlapHop > 0 ? min(roiRefineOverlapHop, roiRefineWindowFrames - 9) : Self.structureGuideWindowHop(windowFrames: roiRefineWindowFrames)) : nil,
+      roiRefineCFGScale: usesSulphurRestoration || roiEnhancer == "roi-refine" ? Float(roiRefineCFGScale) : nil,
+      roiRefineSTGScale: structureGuidePack.map { packSupportsSTG($0) ? Float(roiRefineSTGScale) : 0 },
+      roiRefineGuidanceRescale: usesSulphurRestoration || roiEnhancer == "roi-refine" ? Float(roiRefineGuidanceRescale) : nil,
+      roiRefineOutputCorrections: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineOutputCorrections : nil,
+      roiRefineColourMatch: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineColourMatch : nil,
+      roiRefineTemporalNoiseCorrelation: usesSulphurRestoration || roiEnhancer == "roi-refine" ? Float(roiRefineTemporalNoiseCorrelation) : nil,
+      roiRefineSeed: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineSeed : nil,
+      roiRefineMemoryFirst: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineMemoryFirst : nil,
+      roiRefineMLXCacheMiB: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineMLXCacheMiB : nil,
+      roiRefineRingCapacity: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineRingCapacity : nil,
+      roiRefineAlignedVAE: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineAlignedVAE : nil,
+      roiRefinePruneTokens: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefinePruneTokens : nil,
+      roiRefineTensorOpsTile: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefineTensorOpsTile : nil,
+      roiRefinePreserveRestoration: usesSulphurRestoration || roiEnhancer == "roi-refine" ? roiRefinePreserveRestoration : nil,
+      roiRefineMaximumNoiseSigma: usesSulphurRestoration || roiEnhancer == "roi-refine" ? Float(roiRefineMaximumNoiseSigma) : nil,
+
       detectionEmptyLookahead: max(0, detectionEmptyLookahead),
       detectionMaskReuseSkipFrames: min(
         max(detectionMaskReuseSkipFrames, 0),
         8
       ),
       detectFaceMosaics: detectFaceMosaics,
-      crossfade: restoreCrossfade,
+      crossfade: !skip && restoreCrossfade,
       targetFPS: useFPS ? max(1, fps) : nil,
       targetFPSDenominator: useFPS ? max(1, fpsDenominator) : nil,
       preFPSConversion: preFPSConversion,
@@ -2957,6 +3782,7 @@ final class RestorationRunner: ObservableObject {
       読み込み方式: \(configuration.decoderBackend ?? "avfoundationAsync")
       詳細診断: \(configuration.detailedDiagnostics == true ? "有効（5秒間隔）" : "無効")
       復元モデル: \(restorationModel)
+      復元パイプライン: \(restorationModel == mosaicOnlyRestorationModel ? "Sulphur 2生成復元（モザイクのみ・BasicVSR++なし）" : restorationModel == sulphurStructureGuideRestorationModel ? "BasicVSR++形状ガイド → Sulphur 2 v4生成復元" : "BasicVSR++")
       検出モデル: \(detectionModel)
       分割: \(splitDescription)
       中断再開: \(configuration.resumeExistingSegments == true ? "完成済みセグメントを検査して再利用" : "新規処理")
@@ -2969,8 +3795,8 @@ final class RestorationRunner: ObservableObject {
       テクスチャ: \(String(format: "%.2f", configuration.textureMix))
       スムージング: \(String(format: "%.2f", configuration.smoothStrength))
       エフェクト倍率: \(configuration.effectUpscale)x
-      ROIエンハンサー: \(configuration.roiEnhancerModel == nil ? "無効" : "有効（\(roiEnhancerModel)、強度 \(String(format: "%.2f", configuration.roiEnhancerStrength))）")
-      ROI Refineモード: \(configuration.roiRefineMaximumWindowSide.map { "最大\($0)px・引き継ぎ\(configuration.roiRefineConditionFrames ?? 9)フレーム・\(configuration.roiRefineSteps ?? 2)ステップ" } ?? "対象外")
+      ROIエンハンサー: \(isIntegratedPackRestoration(restorationModel) ? "無効（Sulphur 2は復元モデルに統合）" : configuration.roiEnhancerModel == nil ? "無効" : "有効（\(roiEnhancerModel)、強度 \(String(format: "%.2f", configuration.roiEnhancerStrength))）")
+      ROI Refineモード: \(configuration.roiRefineMaximumWindowSide.map { "最大\($0)px・引き継ぎ\(configuration.roiRefineWindowHop == nil ? "\(configuration.roiRefineConditionFrames ?? 9)フレーム" : "なし（窓を重ねるため）")・\(configuration.roiRefineSteps ?? 2)ステップ・\(configuration.roiRefineWindowFrames ?? 33)フレーム窓\(configuration.roiRefineWindowHop.map { "（\($0)フレームずつ重ねる）" } ?? "")・シード\(configuration.roiRefineSeed ?? 42)" } ?? "対象外")
       枠のなめらかさ: \(configuration.swiftVRFrameSmoothing ?? 0)フレーム
       大きいROIのDistill重ね: \(configuration.roiRefineDistillModel == nil ? "なし" : "512px超に適用")
       揺らぎ低減: \(String(format: "%.2f", configuration.swiftVRTemporalFilter ?? 0))（Apple時間方向ノイズ補正）
@@ -3017,6 +3843,8 @@ final class RestorationRunner: ObservableObject {
     let fixedFrameCount: Int?
     let runnerName: String
     switch model {
+    case MiohRestorationScene.original:
+      return (models, nil, passthroughRestorationRunner)
     case "basicvsrpp-v1.2-coreai-t90":
       prefix = "basicvsrpp-v1.2-t90-fp16"
       fixedFrameCount = 90
@@ -3029,10 +3857,13 @@ final class RestorationRunner: ObservableObject {
       prefix = "basicvsrpp-v1.2-t18-fp16"
       fixedFrameCount = 18
       runnerName = "lada-coreai-runner"
-    case "basicvsrpp-v1.2-coreai-variable":
+    case "basicvsrpp-v1.2-coreai-variable", sulphurStructureGuideRestorationModel:
       prefix = "basicvsrpp-v1.2-variable-coreai"
       fixedFrameCount = nil
       runnerName = "lada-basicvsrpp-variable-runner"
+    case mosaicOnlyRestorationModel:
+      // no restoration model at all: the crop is passed through (see PassthroughRestorer)
+      return (models, nil, passthroughRestorationRunner)
     default:
       return nil
     }
@@ -3046,6 +3877,73 @@ final class RestorationRunner: ObservableObject {
       }
     }
     return nil
+  }
+
+  /// STG needs DiT groups exported with the self-attention skip input; the server refuses STG otherwise.
+  private func packSupportsSTG(_ path: String) -> Bool {
+    let pack = URL(fileURLWithPath: path.trimmingCharacters(in: .whitespacesAndNewlines), isDirectory: true)
+    // A native MXFP8 pack has no exported blocks; its server runs the STG pass itself.
+    if let manifest = try? Data(contentsOf: pack.appendingPathComponent("roi-refine-pack.json")),
+      let object = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
+      object["ditBackend"] as? String == "mxfp8",
+      FileManager.default.fileExists(atPath: pack.appendingPathComponent("mxfp8/catalog.json").path)
+    {
+      return true
+    }
+    let blocks = pack.appendingPathComponent("blocks", isDirectory: true)
+    let reports = (try? FileManager.default.contentsOfDirectory(at: blocks, includingPropertiesForKeys: nil)) ?? []
+    return reports.contains { report in
+      guard report.lastPathComponent.hasSuffix(".aimodel.json"),
+        let data = try? Data(contentsOf: report),
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let layers = object["selfAttentionSkipLayers"] as? [Int]
+      else { return false }
+      return !layers.isEmpty
+    }
+  }
+
+  /// The ROI Refine pack is a structure-guide pack (it then restores like Sulphur 2 and takes the same settings).
+  /// Hop between overlapping windows: about 70% of the window in whole latent frames (8 frames), so neighbours share
+  /// about a third (121 frames: hop 88, 33 shared; 33 frames: hop 24, 9 shared).
+  static func structureGuideWindowHop(windowFrames: Int) -> Int {
+    let latents = (windowFrames - 1) / 8
+    return max(1, Int((Double(latents) * 0.7).rounded())) * 8
+  }
+
+  var roiRefinePackIsStructureGuide: Bool {
+    roiEnhancer == "roi-refine" && structureGuideRestorationPack(path: roiEnhancerModel) != nil
+  }
+
+  /// Whether the structure-guide pack in use can take STG.
+  var activeStructureGuidePackSupportsSTG: Bool {
+    let path = isIntegratedPackRestoration(restorationModel) ? sulphurRestorationPack : roiEnhancerModel
+    return packSupportsSTG(path)
+  }
+
+  /// Only a pack explicitly declaring the v4 two-input contract can be selected as the
+  /// integrated restoration model. A legacy ROI Refine pack would otherwise accept the
+  /// files but interpret both conditions incorrectly.
+  /// A pack with control maps reads the BasicVSR++ restoration to make them; it cannot run without it.
+  private func packHasMapInjection(_ pack: URL) -> Bool {
+    guard let data = try? Data(contentsOf: pack.appendingPathComponent("roi-refine-pack.json")),
+      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return false }
+    return object["mapInjection"] != nil
+  }
+
+  private func structureGuideRestorationPack(path: String) -> URL? {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let root = URL(fileURLWithPath: trimmed, isDirectory: true)
+    let manifest = root.appendingPathComponent("roi-refine-pack.json")
+    guard let data = try? Data(contentsOf: manifest),
+      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      object["inputMode"] as? String == "structure-guide",
+      FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("bin/ltx-video").path),
+      FileManager.default.fileExists(atPath: root.appendingPathComponent("vae.safetensors").path),
+      FileManager.default.fileExists(atPath: root.appendingPathComponent("constants/fps-29.970.safetensors").path)
+    else { return nil }
+    return root
   }
 
   private func nativeDetectionAsset(
@@ -3063,6 +3961,7 @@ final class RestorationRunner: ObservableObject {
     computeUnits: String?
   )? {
     let models = resources.appendingPathComponent("models", isDirectory: true)
+    if model == MiohRestorationScene.original { return (models, "original", 0, 0, 0, 0, 0, 0, nil) }
     let requestsCoreAI = model.hasSuffix("-coreai")
     let requestsCoreML = model.hasSuffix("-coreml")
     let base = model
@@ -3165,13 +4064,13 @@ final class RestorationRunner: ObservableObject {
     if !requestsCoreAI, let coreML = coreMLAsset() {
       return (
         coreML, "yolo", 640, candidateChannels,
-        0, 0, 0, 0.25, "cpuAndNeuralEngine"
+        0, 0, 0, 0.15, "cpuAndNeuralEngine"
       )
     }
     if !requestsCoreML, let coreAI = coreAIAsset() {
       return (
         coreAI, "yolo", 640, candidateChannels,
-        0, 0, 0, 0.25, nil
+        0, 0, 0, 0.15, nil
       )
     }
     return nil
@@ -3225,6 +4124,14 @@ final class RestorationRunner: ObservableObject {
       scale = 2
       coreAIPrefixes = []
       coreMLPrefixes = ["roi-distill-x2"]
+    case "roi-distill-v2-x2-coreml":
+      scale = 2
+      coreAIPrefixes = []
+      coreMLPrefixes = ["roi-distill-v2-x2"]
+    case "roi-distill-v3-x2-coreml":
+      scale = 2
+      coreAIPrefixes = []
+      coreMLPrefixes = ["roi-distill-v3-x2"]
     default:
       return nil
     }
@@ -3326,6 +4233,133 @@ final class RestorationRunner: ObservableObject {
     }
   }
 
+  /// Simple mode's one speed-to-quality scale, 1 (fastest) to 10 (best). It spans both restoration routes:
+  /// 1-4 are BasicVSR++ (the clip length, then an ROI enhancer on top), 5-10 are Sulphur 2 with 3...8 generation
+  /// steps (more steps: slower, finer detail; 8 is the pack's recommendation). Setting a level writes the same
+  /// individual settings the detailed mode edits, so nothing is hidden state. Which levels cost more time is not
+  /// measured for 1-4: the order is the expected one.
+  static let simpleQualityLevels = Array(1...10)
+
+  static func simpleQualityLabel(_ level: Int) -> String {
+    switch level {
+    case 1: return "1 最速：BasicVSR++（36フレーム）"
+    case 2: return "2 BasicVSR++（90フレーム）"
+    case 3: return "3 BasicVSR++＋ROI Distill"
+    case 4: return "4 BasicVSR++＋SwiftVR 2x"
+    default: return "\(level) Sulphur 2・\(level - 2)ステップ" + (level == 10 ? "（最高画質）" : "")
+    }
+  }
+
+  /// The level the current settings match (nil: they match none, e.g. after a change in detailed mode).
+  var simpleQualityLevel: Int? {
+    get {
+      if restorationModel == mosaicOnlyRestorationModel {
+        return (3...8).contains(roiRefineSteps) ? roiRefineSteps + 2 : nil
+      }
+      switch (restorationModel, roiEnhancer) {
+      case ("basicvsrpp-v1.2-coreai-t36", "none"): return 1
+      case ("basicvsrpp-v1.2-coreai-t90", "none"): return 2
+      case ("basicvsrpp-v1.2-coreai-t90", "roi-distill") where roiEnhancerStrength > 0: return 3
+      case ("basicvsrpp-v1.2-coreai-t90", "swiftvr") where roiEnhancerStrength > 0 && roiEnhancerScale == 2: return 4
+      default: return nil
+      }
+    }
+    set {
+      guard let level = newValue, !isRunning else { return }
+      if level >= 5 {
+        selectRestorationModel(mosaicOnlyRestorationModel)
+        let range = roiRefineStepRange
+        roiRefineSteps = min(max(level - 2, range.lowerBound), range.upperBound)
+        return
+      }
+      selectRestorationModel(level == 1 ? "basicvsrpp-v1.2-coreai-t36" : "basicvsrpp-v1.2-coreai-t90")
+      swiftVRTemporalFilter = 1.0
+      switch level {
+      case 3:
+        selectROIEnhancer("roi-distill")
+        roiEnhancerStrength = 1.0
+      case 4:
+        selectROIEnhancer("swiftvr")
+        roiEnhancerScale = 2
+        roiEnhancerStrength = 1.0
+      default:
+        selectROIEnhancer("none")
+      }
+    }
+  }
+
+  /// Switch between simple and detailed mode. Entering simple mode sets the detailed settings aside and applies the
+  /// recommended values; going back restores exactly those detailed settings. Input, output and overwrite stay as
+  /// they are now, so the file being worked on is never swapped.
+  func switchSettingsMode(to mode: MiohSettingsMode) {
+    guard mode != settingsMode, !isRunning else { return }
+    let current = currentDefaultsSnapshot()
+    let defaults = UserDefaults.standard
+    switch mode {
+    case .simple:
+      if let data = try? JSONEncoder().encode(current) { defaults.set(data, forKey: detailedBackupKey) }
+      applyRecommendedSettings(keeping: current)
+      appendLog("かんたん設定モード: おすすめ値を適用しました（詳細設定は退避済み）\n")
+    case .detailed:
+      if let data = defaults.data(forKey: detailedBackupKey),
+        var saved = try? JSONDecoder().decode(MiohUserDefaultsSnapshot.self, from: data)
+      {
+        saved.inputPath = current.inputPath
+        saved.outputPath = current.outputPath
+        saved.overwrite = current.overwrite
+        apply(defaults: saved)
+        appendLog("詳細設定モード: 退避していた詳細設定を復元しました\n")
+      } else {
+        appendLog("詳細設定モード: 退避した設定がないため、現在の値のまま表示します\n")
+      }
+    }
+    settingsMode = mode
+    defaults.set(mode.rawValue, forKey: MiohSettingsMode.storageKey)
+  }
+
+  /// The recommended values: the factory defaults plus the model's own setup (`selectRestorationModel`) and, for a
+  /// Sulphur 2 pack, the first recommendation of its manifest. What stays as it is: files and folders, overwrite,
+  /// the chosen restoration model and pack, and the Mac-specific memory, parallelism and playback values.
+  private func applyRecommendedSettings(keeping current: MiohUserDefaultsSnapshot) {
+    var recommended = MiohUserDefaultsSnapshot.factory(capabilities: capabilities)
+    recommended.inputPath = current.inputPath
+    recommended.outputPath = current.outputPath
+    recommended.overwrite = current.overwrite
+    recommended.tempDirectory = current.tempDirectory
+    recommended.ffmpegTempDirectory = current.ffmpegTempDirectory
+    recommended.ladaTempDirectory = current.ladaTempDirectory
+    recommended.restorationModel = current.restorationModel
+    recommended.customRestorationModel = current.customRestorationModel
+    recommended.sulphurRestorationPack = current.sulphurRestorationPack
+    recommended.nativeParallelWorkers = current.nativeParallelWorkers
+    recommended.roiRefineMemoryFirst = current.roiRefineMemoryFirst
+    recommended.roiRefineMLXCacheMiB = current.roiRefineMLXCacheMiB
+    recommended.roiRefineRingCapacity = current.roiRefineRingCapacity
+    recommended.roiRefineTensorOpsTile = current.roiRefineTensorOpsTile
+    recommended.memoryCleanupInterval = current.memoryCleanupInterval
+    recommended.cleanupTriggerGB = current.cleanupTriggerGB
+    recommended.useMPSMemoryFraction = current.useMPSMemoryFraction
+    recommended.mpsMemoryFraction = current.mpsMemoryFraction
+    recommended.previewBufferLimit = current.previewBufferLimit
+    recommended.previewRestorationModel = current.previewRestorationModel
+    recommended.previewCustomRestorationModel = current.previewCustomRestorationModel
+    recommended.previewDetectionModel = current.previewDetectionModel
+    recommended.previewCustomDetectionModel = current.previewCustomDetectionModel
+    recommended.previewRealtimeOptimization = current.previewRealtimeOptimization
+    recommended.previewLimitHighFrameRate = current.previewLimitHighFrameRate
+    recommended.previewUseSafariCompatibleHLS = current.previewUseSafariCompatibleHLS
+    recommended.previewHLSQuality = current.previewHLSQuality
+    recommended.previewProjectionMode = current.previewProjectionMode
+    recommended.previewVideoLayout = current.previewVideoLayout
+    recommended.previewEye = current.previewEye
+    recommended.previewCameraFOV = current.previewCameraFOV
+    apply(defaults: recommended)
+    selectRestorationModel(restorationModel)
+    if isIntegratedPackRestoration(restorationModel), let preset = roiRefinePackPresets.first {
+      roiRefinePackPresetName = preset.name
+    }
+  }
+
   func resetDefaultsToFactory() {
     UserDefaults.standard.removeObject(forKey: defaultsKey)
     apply(defaults: .factory(capabilities: capabilities))
@@ -3394,6 +4428,7 @@ final class RestorationRunner: ObservableObject {
       mp4FastStart: mp4FastStart,
       restorationModel: restorationModel,
       customRestorationModel: customRestorationModel,
+      sulphurRestorationPack: sulphurRestorationPack,
       useMaxClipLength: useMaxClipLength,
       maxClipLength: maxClipLength,
       useRestoreMaxFrames: useRestoreMaxFrames,
@@ -3422,6 +4457,27 @@ final class RestorationRunner: ObservableObject {
       roiRefineWindowSide: roiRefineWindowSide,
       roiRefineContinuationFrames: roiRefineContinuationFrames,
       roiRefineSteps: roiRefineSteps,
+      roiRefineWindowFrames: roiRefineWindowFrames,
+      roiRefineOverlapWindows: roiRefineOverlapWindows,
+      roiRefineCFGScale: roiRefineCFGScale,
+      roiRefineSTGScale: roiRefineSTGScale,
+      roiRefineGuidanceRescale: roiRefineGuidanceRescale,
+      roiRefineOutputCorrections: roiRefineOutputCorrections,
+      roiRefineColourMatch: roiRefineColourMatch,
+      roiRefineTemporalNoiseCorrelation: roiRefineTemporalNoiseCorrelation,
+      roiRefineSeed: roiRefineSeed,
+      roiRefineMemoryFirst: roiRefineMemoryFirst,
+      roiRefineMLXCacheMiB: roiRefineMLXCacheMiB,
+      roiRefineRingCapacity: roiRefineRingCapacity,
+      roiRefineOverlapHop: roiRefineOverlapHop,
+      roiRefineAlignedVAE: roiRefineAlignedVAE,
+      roiRefinePruneTokens: roiRefinePruneTokens,
+      roiRefineTensorOpsTile: roiRefineTensorOpsTile,
+      roiRefinePreserveRestoration: roiRefinePreserveRestoration,
+      roiRefineMaximumNoiseSigma: roiRefineMaximumNoiseSigma,
+      roiRefineDistillMinimumCrop: roiRefineDistillMinimumCrop,
+      roiDistillVersion: roiDistillVersion,
+      roiRefineDistillStrength: roiRefineDistillStrength,
       roiRefineUse1024Window: roiRefineWindowSide == 1024,
       roiRefineFastMode: roiRefineFastMode,
       detectionModel: detectionModel,
@@ -3510,11 +4566,12 @@ final class RestorationRunner: ObservableObject {
 
     restorationModel = restorationModels.contains(snapshot.restorationModel) ? snapshot.restorationModel : capabilities.defaultRestorationModel
     customRestorationModel = snapshot.customRestorationModel
+    sulphurRestorationPack = snapshot.sulphurRestorationPack ?? ""
     useMaxClipLength = snapshot.useMaxClipLength
-    maxClipLength = min(max(snapshot.maxClipLength, 1), miohMaximumClipFrames)
+    maxClipLength = min(max(snapshot.maxClipLength, 1), maximumClipFrames)
     useRestoreMaxFrames = snapshot.useRestoreMaxFrames
     restoreMaxFrames = snapshot.restoreMaxFrames > 0
-      ? min(snapshot.restoreMaxFrames, miohMaximumClipFrames)
+      ? min(snapshot.restoreMaxFrames, maximumClipFrames)
       : snapshot.restoreMaxFrames
     restoreTemporalOverlap = min(max(snapshot.restoreTemporalOverlap ?? 8, 0), 120)
     restoreCrossfade = snapshot.restoreCrossfade ?? true
@@ -3527,6 +4584,7 @@ final class RestorationRunner: ObservableObject {
     smoothStrength = min(max(snapshot.smoothStrength, 0), 1)
     effectUpscale = min(max(snapshot.effectUpscale, 1), 4)
     roiEnhancer = enhancerModels.contains(snapshot.roiEnhancer) ? snapshot.roiEnhancer : "none"
+    if isIntegratedPackRestoration(restorationModel) { roiEnhancer = "none" }
     roiEnhancerModel = snapshot.roiEnhancerModel
     roiEnhancerModelsByMethod = snapshot.roiEnhancerModelsByMethod ?? [:]
     roiEnhancerScale = min(max(snapshot.roiEnhancerScale, 1), 8)
@@ -3542,12 +4600,37 @@ final class RestorationRunner: ObservableObject {
     roiRefineDistill = snapshot.roiRefineDistill ?? true
     let savedWindowSide = snapshot.roiRefineWindowSide
       ?? ((snapshot.roiRefineUse1024Window ?? false) ? 1024 : 512)
-    roiRefineWindowSide = savedWindowSide == 256 ? 384
-      : ([384, 512, 1024].contains(savedWindowSide) ? savedWindowSide : 512)
+    roiRefineWindowSide = [256, 384, 512, 768, 1024].contains(savedWindowSide) ? savedWindowSide : 512
     let savedContinuation = snapshot.roiRefineContinuationFrames ?? 9
-    roiRefineContinuationFrames = savedContinuation <= 1 ? 1 : 9
+    roiRefineContinuationFrames = [0, 1, 9, 17].contains(savedContinuation) ? savedContinuation : 9
     roiRefineSteps = min(max(snapshot.roiRefineSteps ?? 2, 1), 8)
-    roiRefineFastMode = snapshot.roiRefineFastMode ?? false
+    let savedWindowFrames = snapshot.roiRefineWindowFrames ?? 33
+    roiRefineWindowFrames = [33, 65, 89, 121].contains(savedWindowFrames) ? savedWindowFrames : 33
+    roiRefineOverlapWindows = snapshot.roiRefineOverlapWindows ?? true
+    roiRefineCFGScale = min(max(snapshot.roiRefineCFGScale ?? 1, 1), 5)
+    roiRefineSTGScale = min(max(snapshot.roiRefineSTGScale ?? 1, 0), 3)
+    roiRefineGuidanceRescale = min(max(snapshot.roiRefineGuidanceRescale ?? 0.7, 0), 1)
+    // Migrate the old overriding preset once; manual settings remain editable thereafter.
+    if snapshot.roiRefineFastMode == true { roiRefineWindowSide = 384; roiRefineContinuationFrames = 1 }
+    roiRefineFastMode = false
+    roiRefinePreserveRestoration = snapshot.roiRefinePreserveRestoration ?? true
+    roiRefineMaximumNoiseSigma = min(max(snapshot.roiRefineMaximumNoiseSigma ?? 0.5, 0.1), 1)
+    roiRefineOutputCorrections = snapshot.roiRefineOutputCorrections ?? false
+    roiRefineColourMatch = snapshot.roiRefineColourMatch ?? true
+    roiRefineTemporalNoiseCorrelation = min(max(snapshot.roiRefineTemporalNoiseCorrelation ?? 0, 0), 0.99)
+    roiRefineSeed = min(max(snapshot.roiRefineSeed ?? 42, 0), 2_147_483_647)
+    roiRefineMemoryFirst = snapshot.roiRefineMemoryFirst ?? true
+    roiRefineMLXCacheMiB = min(max(snapshot.roiRefineMLXCacheMiB ?? 256, 0), 8192)
+    roiRefineRingCapacity = min(max(snapshot.roiRefineRingCapacity ?? 8, 1), 240)
+    roiRefineOverlapHop = min(max(snapshot.roiRefineOverlapHop ?? 0, 0) / 8 * 8, roiRefineWindowFrames - 9)
+    roiRefineDistillMinimumCrop = min(max(snapshot.roiRefineDistillMinimumCrop ?? 512, 0), 4096)
+    roiDistillVersion = ["v1", "v2", "v3"].contains(snapshot.roiDistillVersion ?? "v1") ? (snapshot.roiDistillVersion ?? "v1") : "v1"
+    roiRefineDistillStrength = min(max(snapshot.roiRefineDistillStrength ?? 0.5, 0), 1)
+    roiRefineAlignedVAE = snapshot.roiRefineAlignedVAE ?? true
+    roiRefinePruneTokens = snapshot.roiRefinePruneTokens ?? true
+    roiRefineTensorOpsTile = ["auto", "32", "64"].contains(snapshot.roiRefineTensorOpsTile ?? "auto")
+      ? (snapshot.roiRefineTensorOpsTile ?? "auto") : "auto"
+
 
     detectionModel = detectionModels.contains(snapshot.detectionModel) ? snapshot.detectionModel : "v2-coreml"
     customDetectionModel = snapshot.customDetectionModel
@@ -4297,6 +5380,7 @@ private final class MiohAppState: ObservableObject {
 }
 
 struct ContentView: View {
+  @AppStorage("mioh.detailedLogTab") private var detailedLogTab = false
   @ObservedObject private var appState = MiohAppState.shared
   @ObservedObject private var runner = MiohAppState.shared.runner
   @ObservedObject private var player = MiohAppState.shared.player
@@ -4305,6 +5389,8 @@ struct ContentView: View {
   @ObservedObject private var remoteStreaming = MiohAppState.shared.remoteStreaming
   @ObservedObject private var cluster = MiohAppState.shared.cluster
   @State private var replaceOutputCandidate: URL?
+  @State private var isNamingROIRefinePreset = false
+  @State private var newROIRefinePresetName = ""
 
   var body: some View {
     VStack(spacing: 0) {
@@ -4322,23 +5408,29 @@ struct ContentView: View {
         )
           .tabItem { Label("ブラウザ", systemImage: "globe") }
           .tag(WorkspaceTab.browser)
-        processingTab
-          .tabItem { Label("分割", systemImage: "square.split.2x1") }
-          .tag(WorkspaceTab.processing)
-        restorationTab
-          .tabItem { Label("復元", systemImage: "wand.and.stars") }
-          .tag(WorkspaceTab.restoration)
-        detectionTab
-          .tabItem { Label("検出", systemImage: "viewfinder") }
-          .tag(WorkspaceTab.detection)
-        encodingTab
-          .tabItem { Label("出力", systemImage: "video") }
-          .tag(WorkspaceTab.encoding)
-        memoryTab
-          .tabItem { Label("メモリ", systemImage: "memorychip") }
-          .tag(WorkspaceTab.memory)
-        settingsTab.tabItem { Label("設定", systemImage: "gearshape") }
-          .tag(WorkspaceTab.settings)
+        if runner.settingsMode == .detailed {
+          processingTab
+            .tabItem { Label("分割", systemImage: "square.split.2x1") }
+            .tag(WorkspaceTab.processing)
+          restorationTab
+            .tabItem { Label("復元", systemImage: "wand.and.stars") }
+            .tag(WorkspaceTab.restoration)
+          detectionTab
+            .tabItem { Label("検出", systemImage: "viewfinder") }
+            .tag(WorkspaceTab.detection)
+          encodingTab
+            .tabItem { Label("出力", systemImage: "video") }
+            .tag(WorkspaceTab.encoding)
+          memoryTab
+            .tabItem { Label("メモリ", systemImage: "memorychip") }
+            .tag(WorkspaceTab.memory)
+          settingsTab.tabItem { Label("設定", systemImage: "gearshape") }
+            .tag(WorkspaceTab.settings)
+        } else {
+          simpleRestorationTab
+            .tabItem { Label("復元", systemImage: "wand.and.stars") }
+            .tag(WorkspaceTab.restoration)
+        }
         RealtimePlayerView(controller: player, runner: runner)
           .tabItem { Label("再生", systemImage: "play.rectangle") }
           .tag(WorkspaceTab.playback)
@@ -4346,6 +5438,7 @@ struct ContentView: View {
           .tabItem { Label("ログ", systemImage: "terminal") }
           .tag(WorkspaceTab.log)
       }
+      .disabled(runner.sceneMode && runner.isRunning)
       .padding(.horizontal, 14)
       ProgressView(value: cluster.isRunning ? cluster.progress : runner.progress)
         .progressViewStyle(.linear).padding(.horizontal, 20)
@@ -4397,6 +5490,23 @@ struct ContentView: View {
         Text(runner.restorationModel).font(.caption).foregroundStyle(.secondary)
       }
       Spacer()
+      Picker("設定モード", selection: Binding(
+        get: { runner.settingsMode },
+        set: { mode in
+          runner.switchSettingsMode(to: mode)
+          if mode == .simple, ![.basic, .browser, .restoration, .playback, .log].contains(appState.selectedTab) {
+            appState.selectedTab = .basic
+          }
+        }
+      )) {
+        Text("かんたん").tag(MiohSettingsMode.simple)
+        Text("詳細").tag(MiohSettingsMode.detailed)
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .frame(width: 140)
+      .disabled(runner.isRunning || cluster.isRunning)
+      .help("かんたん: おすすめ値で動かし、よく使う項目だけ表示します。詳細: すべての設定を表示します。")
       let visibleStatus = cluster.isRunning || cluster.serviceActive
         ? cluster.status : runner.status
       Text(L(visibleStatus)).font(.callout.monospacedDigit())
@@ -4450,10 +5560,11 @@ struct ContentView: View {
           .font(.caption)
           .foregroundStyle(.orange)
         }
-        PathSettingRow(title: "一時フォルダ", value: $runner.tempDirectory) { runner.choosePath(\.tempDirectory) }
-        PathSettingRow(title: "FFmpeg一時フォルダ", value: $runner.ffmpegTempDirectory) { runner.choosePath(\.ffmpegTempDirectory) }
-        PathSettingRow(title: "mioh一時フォルダ", value: $runner.ladaTempDirectory) { runner.choosePath(\.ladaTempDirectory) }
+        if runner.settingsMode == .detailed { PathSettingRow(title: "一時フォルダ", value: $runner.tempDirectory) { runner.choosePath(\.tempDirectory) } }
+        if runner.settingsMode == .detailed { PathSettingRow(title: "FFmpeg一時フォルダ", value: $runner.ffmpegTempDirectory) { runner.choosePath(\.ffmpegTempDirectory) } }
+        if runner.settingsMode == .detailed { PathSettingRow(title: "mioh一時フォルダ", value: $runner.ladaTempDirectory) { runner.choosePath(\.ladaTempDirectory) } }
       }
+      MiohSceneEditor(runner: runner)
       Section("実行") {
         LabeledContent("実行エンジン") {
           Text("Swiftネイティブ / Core AI")
@@ -4537,14 +5648,71 @@ struct ContentView: View {
   private var restorationTab: some View {
     Form {
       Section("モデル") {
-        Picker("復元モデル", selection: $runner.restorationModel) {
+        Picker("復元モデル", selection: Binding(
+          get: { runner.restorationModel },
+          set: { runner.selectRestorationModel($0) }
+        )) {
           ForEach(runner.restorationModels, id: \.self) {
             Text(restorationModelLabel($0)).tag($0)
           }
         }
+        if isIntegratedPackRestoration(runner.restorationModel) {
+          Text(runner.restorationModel == mosaicOnlyRestorationModel
+            ? "元モザイクだけを生成条件にして、Sulphur 2がROIを直接復元します。BasicVSR++は動かしません。マップなしのパックを選んでください（マップ付きのパックはBasicVSR++の復元からマップを作るため使えません）。"
+            : "元モザイクを生成条件、BasicVSR++を輪郭・向き・接触位置だけの形状ガイドとして使い、Sulphur 2がROIを直接復元します。ROIエンハンサーではなく、この一連を1つの復元モデルとして実行します。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          if runner.restorationModel == mosaicOnlyRestorationModel {
+            Button("学習と同じ設定にする（窓121・hop 88・クリップ121・重なり33）") {
+              runner.applyMosaicOnlyTrainedShape()
+            }
+            Text("現在: 窓\(runner.roiRefineWindowFrames)・hop \(runner.roiRefineOverlapHop)・クリップ\(runner.maxClipLength)・重なり\(runner.restoreTemporalOverlap)")
+              .font(.caption).foregroundStyle(.secondary)
+          }
+          LabeledContent("Sulphur 2パック") {
+            HStack {
+              TextField("未指定", text: $runner.sulphurRestorationPack)
+                .textFieldStyle(.roundedBorder)
+              Button { runner.chooseSulphurRestorationPack() } label: {
+                Image(systemName: "folder")
+              }
+              .help("structure-guide復元パックを選択")
+            }
+          }
+          Picker("内部計算の最大サイズ", selection: $runner.roiRefineWindowSide) {
+            Text("256px").tag(256)
+            Text("384px").tag(384)
+            Text("512px").tag(512)
+            Text("768px").tag(768)
+            Text("1024px").tag(1024)
+          }
+          .pickerStyle(.segmented)
+          Picker("窓間の引き継ぎ", selection: $runner.roiRefineContinuationFrames) {
+            Text("なし").tag(0)
+            Text("1フレーム").tag(1)
+            Text("9フレーム").tag(9)
+            Text("17フレーム").tag(17)
+          }
+          .pickerStyle(.segmented)
+          Picker("生成ステップ数", selection: Binding(
+            get: { min(max(runner.roiRefineSteps, runner.roiRefineStepRange.lowerBound), runner.roiRefineStepRange.upperBound) },
+            set: { runner.roiRefineSteps = $0 }
+          )) {
+            ForEach(Array(runner.roiRefineStepRange), id: \.self) { Text("\($0)").tag($0) }
+          }
+          .pickerStyle(.segmented)
+          Picker("窓の長さ", selection: $runner.roiRefineWindowFrames) {
+            ForEach([33, 65, 89, 121], id: \.self) { Text("\($0)").tag($0) }
+          }
+          .pickerStyle(.segmented)
+          structureGuideGuidanceFields
+          roiRefineUserOptionFields
+          integerSliderField("形状枠のなめらかさ", value: $runner.swiftVRFrameSmoothing, range: 0...30, step: 1)
+          roiRefineOutputCorrectionFields
+        }
         Toggle("最大クリップ長を指定", isOn: $runner.useMaxClipLength)
         if runner.useMaxClipLength {
-          LabeledContent("最大クリップ長") { Stepper(value: $runner.maxClipLength, in: 1...miohMaximumClipFrames) { Text("\(runner.maxClipLength)") } }
+          LabeledContent("最大クリップ長") { Stepper(value: $runner.maxClipLength, in: 1...runner.maximumClipFrames) { Text("\(runner.maxClipLength)") } }
         }
         Toggle("復元チャンク数を指定", isOn: $runner.useRestoreMaxFrames)
         if runner.useRestoreMaxFrames {
@@ -4570,12 +5738,18 @@ struct ContentView: View {
         LabeledContent("エフェクト倍率") { Stepper(value: $runner.effectUpscale, in: 1...4) { Text("\(runner.effectUpscale)x") } }
       }
       Section("ROIエンハンサー") {
+        if isIntegratedPackRestoration(runner.restorationModel) {
+          Text("Sulphur 2は復元モデルとして実行されるため、ROIエンハンサーは重ねません。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
         Picker("方式", selection: Binding(
           get: { runner.roiEnhancer },
           set: { runner.selectROIEnhancer($0) }
         )) {
           ForEach(runner.enhancerModels, id: \.self) { Text(RestorationRunner.enhancerDisplayName($0)).tag($0) }
         }
+        .disabled(isIntegratedPackRestoration(runner.restorationModel))
         if runner.roiEnhancer != "none" {
           if runner.roiEnhancer == "roi-distill" {
             Text("実験用のSwiftVR蒸留モデル。復元済みの同じROIの前後2フレームを使い、256pxから512pxへ補強します。5フレーム入力のCore MLモデルを選択してください。既存SwiftVRとは別処理で、画質改善は未承認です。")
@@ -4588,7 +5762,7 @@ struct ContentView: View {
               .foregroundStyle(.secondary)
           }
           if runner.roiEnhancer == "roi-refine" {
-            Text("書き出し専用。BasicVSR++で復元した各シーンのROIを、LTX-2.3（Sulphur 2）のIC-LoRAで512pxに描き直して合成します。33フレームずつ、モザイクの範囲だけを描き直します（33フレームで約17秒、メモリ約15GB）。描かれるのはそれらしい細部で、元の細部の再現ではありません。描き直しパックのフォルダを選択してください。")
+            Text("書き出し専用。BasicVSR++で復元した各シーンのROIを、LTX-2.3（Sulphur 2）のIC-LoRAで512pxに描き直して合成します。指定した長さの窓で、モザイクの範囲を描き直します。処理時間とメモリ使用量は設定によって変わります。描かれるのはそれらしい細部で、元の細部の再現ではありません。描き直しパックのフォルダを選択してください。")
               .font(.caption)
               .foregroundStyle(.secondary)
           }
@@ -4633,49 +5807,106 @@ struct ContentView: View {
             .foregroundStyle(.secondary)
         }
         if runner.roiEnhancer != "none" {
-          doubleSliderField("揺らぎ低減", value: $runner.swiftVRTemporalFilter, range: 0...1, step: 0.05)
-          Text("エンハンサーの合成結果に、前後のフレームを使うAppleの時間方向ノイズ除去をかけて、質感のチラつきを抑えます。検出マスクの内側だけに適用します。0でオフ。強くすると細かいざらつきも減ります。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-          if runner.roiEnhancer == "roi-refine" {
-            Toggle("高速モード（384px・引き継ぎ1）", isOn: $runner.roiRefineFastMode)
-            Text("内部計算窓を最大384pxにし、33フレーム窓の引き継ぎを9から1フレームへ減らします。ROI Refineは1レーンで実行します。512px高品質モードより約2倍の高速化を狙う設定です。")
+          if runner.roiEnhancer != "roi-refine" {
+            doubleSliderField("揺らぎ低減", value: $runner.swiftVRTemporalFilter, range: 0...1, step: 0.05)
+            Text("エンハンサーの合成結果に、前後のフレームを使うAppleの時間方向ノイズ除去をかけて、質感のチラつきを抑えます。検出マスクの内側だけに適用します。0でオフ。強くすると細かいざらつきも減ります。")
               .font(.caption)
               .foregroundStyle(.secondary)
-            DisclosureGroup("詳細設定") {
-              Picker("内部計算の最大サイズ", selection: $runner.roiRefineWindowSide) {
-                Text("384px").tag(384)
-                Text("512px").tag(512)
-                Text("1024px").tag(1024)
-              }
-              .pickerStyle(.segmented)
-              Picker("窓間の引き継ぎ", selection: $runner.roiRefineContinuationFrames) {
-                Text("1フレーム").tag(1)
-                Text("9フレーム").tag(9)
-              }
-              .pickerStyle(.segmented)
+          }
+          if runner.roiEnhancer == "roi-refine" {
+            Picker("品質プリセット", selection: $runner.roiRefineQualityLevel) {
+              Text("カスタム").tag(Int?.none)
+              ForEach(ROIRefineQualityPreset.all, id: \.level) { Text($0.label).tag(Int?.some($0.level)) }
             }
-            .disabled(runner.roiRefineFastMode)
-            Text(runner.roiRefineFastMode
-              ? "高速プリセットが詳細設定より優先されます。個別調整する場合は高速モードをオフにしてください。"
-              : "内部サイズと窓間の引き継ぎを個別に指定します。1024pxは実測で約6倍遅く、現在のLoRAでは細部差が小さい設定です。")
+            Text("1が最速、10が最も重い設定です。変更するのは内部サイズ、ステップ数、窓の長さ、窓を重ねる、窓を進めるフレーム数、引き継ぎ、最大クリップ長だけです。生成後の補正、CFG、STG、強度は変更しません。8以上は処理時間とメモリが大きく増えます。")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            if !runner.roiRefinePackPresets.isEmpty {
+              Picker("このパックのおすすめ", selection: $runner.roiRefinePackPresetName) {
+                Text("カスタム").tag(String?.none)
+                ForEach(runner.roiRefinePackPresets, id: \.name) { Text($0.name).tag(String?.some($0.name)) }
+              }
+              Text("使っているパックが勧める組み合わせです。選ぶと変わるのはステップ数、CFG、STG、ガイダンス補正の4つだけで、選ぶまで現在の設定はそのままです。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Picker("保存した設定", selection: $runner.roiRefineSavedPresetName) {
+              Text("なし").tag(String?.none)
+              ForEach(runner.roiRefineSavedPresets, id: \.name) { Text($0.name).tag(String?.some($0.name)) }
+            }
+            HStack {
+              Button("現在の設定を名前をつけて保存…") {
+                newROIRefinePresetName = runner.roiRefineSavedPresetName ?? ""
+                isNamingROIRefinePreset = true
+              }
+              Button("削除") {
+                if let name = runner.roiRefineSavedPresetName { runner.deleteROIRefinePreset(named: name) }
+              }
+              .disabled(runner.roiRefineSavedPresetName == nil)
+            }
+            .alert("設定の名前", isPresented: $isNamingROIRefinePreset) {
+              TextField("名前", text: $newROIRefinePresetName)
+              Button("保存") { runner.saveROIRefinePreset(named: newROIRefinePresetName) }
+              Button("キャンセル", role: .cancel) {}
+            } message: {
+              Text("同じ名前があれば上書きします。")
+            }
+            Text("品質プリセットの項目に加えて、CFG、STG、生成方式、生成後の補正、強度なども保存します。入力・出力、一時フォルダ、メモリ関連の値は含みません。")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            Picker("内部計算の最大サイズ", selection: $runner.roiRefineWindowSide) {
+              Text("256px").tag(256)
+              Text("384px").tag(384)
+              Text("512px").tag(512)
+              Text("768px").tag(768)
+              Text("1024px").tag(1024)
+            }
+            .pickerStyle(.segmented)
+            Picker("窓間の引き継ぎ", selection: $runner.roiRefineContinuationFrames) {
+              Text("なし").tag(0)
+              Text("1フレーム").tag(1)
+              Text("9フレーム").tag(9)
+              Text("17フレーム").tag(17)
+            }
+            .pickerStyle(.segmented)
+            Text("内部サイズと窓間の引き継ぎを個別に指定します。プリセット適用後も自由に変更できます。")
               .font(.caption)
               .foregroundStyle(.secondary)
             Picker("ステップ数", selection: $runner.roiRefineSteps) {
               ForEach(1...8, id: \.self) { Text("\($0)").tag($0) }
             }
             .pickerStyle(.segmented)
-            Text("33フレーム窓ごとのノイズ除去の回数。処理時間はほぼ回数に比例します。2が標準（3と同等の見た目で約3割速い）。4以上は強いノイズから描き始めるので、元の形から離れやすくなります。")
+            Text("窓ごとのノイズ除去の回数です。ステップ数を増やすと処理時間も延び、生成結果が変わります。")
               .font(.caption)
               .foregroundStyle(.secondary)
+            Group {
+              Picker("窓の長さ", selection: $runner.roiRefineWindowFrames) {
+                ForEach([33, 65, 89, 121], id: \.self) { Text("\($0)").tag($0) }
+              }
+              .pickerStyle(.segmented)
+              structureGuideGuidanceFields
+            }
+            roiRefineUserOptionFields
             Toggle("大きいROIにROI Distillを重ねる", isOn: $runner.roiRefineDistill)
-            Text("ROI Refineは512pxで描き直すので、それより大きいROI（元の切り出しが512px超）は解像度が足りません。ROI Refineの結果にROI Distillの細部を上乗せします（処理時間は約1割増え、細部は約3割増えます）。")
+            Text("指定した最小ROIサイズを超える切り出しに、ROI Distillの細部を上乗せします。処理時間と生成結果が変わります。")
               .font(.caption)
               .foregroundStyle(.secondary)
-            integerSliderField("なじませ範囲", value: $runner.swiftVRStabilizationRadius, range: 1...8, step: 1)
-            Text("ROI Refineの結果を前後何フレームまで混ぜるか。BasicVSR++の結果が似ている所だけを混ぜるので、動いた所は混ざらず、止まった場面ほど細部の揺らぎが減ります。1でオフ。")
-              .font(.caption)
-              .foregroundStyle(.secondary)
+            if runner.roiRefineDistill {
+              Picker("重ねるDistillのモデル", selection: $runner.roiDistillVersion) {
+                Text("v1（step 19000）").tag("v1")
+                Text("v2（ランダム切り出し・SwiftVR教師、step 20000）").tag("v2")
+                Text("v3（本物の4K教師・48x12、step 20000）").tag("v3")
+              }
+              .pickerStyle(.menu)
+              doubleSliderField("重ねる強さ", value: $runner.roiRefineDistillStrength, range: 0...1, step: 0.05)
+              Text("Distillの細部を、どれだけ上乗せするか。1で全部、0で何も足しません。v2は強めに効くので、まず0.5から。v3は画素の変化が小さく、1でも控えめです。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              Text("選んだ版のモデルがアプリに入っていないときは、Distillの重ねは行われません。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            roiRefineOutputCorrectionFields
           }
           if runner.roiEnhancerSupportsFrameSmoothing {
             integerSliderField("枠のなめらかさ", value: $runner.swiftVRFrameSmoothing, range: 0...30, step: 1)
@@ -4689,6 +5920,66 @@ struct ContentView: View {
     }.formStyle(.grouped)
   }
 
+
+  /// Simple mode's 復元 tab: the restoration model (and its Sulphur 2 pack), and a read-only view of the recommended
+  /// values that are applied for everything else.
+  private var simpleRestorationTab: some View {
+    Form {
+      Section("画質と速さ") {
+        Picker("画質・速さ（10段階）", selection: Binding(
+          get: { runner.simpleQualityLevel },
+          set: { runner.simpleQualityLevel = $0 }
+        )) {
+          Text("カスタム").tag(Int?.none)
+          ForEach(RestorationRunner.simpleQualityLevels, id: \.self) {
+            Text(RestorationRunner.simpleQualityLabel($0)).tag(Int?.some($0))
+          }
+        }
+        .disabled(runner.isRunning)
+        Text("1〜4はBasicVSR++（速い）、5〜10はSulphur 2（段階が上がるほど遅く、細部が出ます）。10がおすすめの最高画質です。")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        if isIntegratedPackRestoration(runner.restorationModel) {
+          LabeledContent("Sulphur 2パック") {
+            HStack {
+              TextField("未指定", text: $runner.sulphurRestorationPack)
+                .textFieldStyle(.roundedBorder)
+              Button { runner.chooseSulphurRestorationPack() } label: {
+                Image(systemName: "folder")
+              }
+              .help("structure-guide復元パックを選択")
+            }
+          }
+          .disabled(runner.isRunning)
+          if runner.sulphurRestorationPack.trimmingCharacters(in: .whitespaces).isEmpty {
+            Text("Sulphur 2パックを指定してください。未指定のままでは実行できません。")
+              .font(.caption)
+              .foregroundStyle(.orange)
+          }
+        }
+      }
+      if isIntegratedPackRestoration(runner.restorationModel) {
+        Section("おすすめ設定（自動）") {
+          LabeledContent("内部計算の最大サイズ") { Text("\(runner.roiRefineWindowSide)px") }
+          LabeledContent("生成ステップ数") { Text("\(runner.roiRefineSteps)") }
+          LabeledContent("窓の長さ") { Text("\(runner.roiRefineWindowFrames)フレーム") }
+          LabeledContent("CFG / STG / 補正") {
+            Text("\(runner.roiRefineCFGScale.formatted()) / \(runner.roiRefineSTGScale.formatted()) / \(runner.roiRefineGuidanceRescale.formatted())")
+          }
+          LabeledContent("シード") { Text("\(runner.roiRefineSeed)") }
+          Text("これらはおすすめ値で自動設定されています（パックにおすすめがあればその先頭）。変えたいときは右上で「詳細」に切り替えてください。かんたんに戻すと、詳細で変えた値は退避され、詳細に戻すと元の値が復元されます。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      } else {
+        Section("おすすめ設定（自動）") {
+          Text("検出・合成・出力などはおすすめ値で自動設定されています。変えたいときは右上で「詳細」に切り替えてください。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
+    }.formStyle(.grouped)
+  }
 
   private var detectionTab: some View {
     Form {
@@ -5034,11 +6325,24 @@ struct ContentView: View {
   }
 
   private var logTab: some View {
-    ScrollView {
-      Text(activeLogText.isEmpty ? " " : activeLogText)
-        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .topLeading).padding(12)
-    }.background(Color(nsColor: .textBackgroundColor)).padding(.vertical, 10)
+    VStack(alignment: .leading, spacing: 8) {
+      Picker("ログの表示", selection: $detailedLogTab) {
+        Text("簡易ログ").tag(false)
+        Text("詳細ログ").tag(true)
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .frame(maxWidth: 240)
+      ScrollView {
+        Text(visibleLogText.isEmpty ? " " : visibleLogText)
+          .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .topLeading).padding(12)
+      }.background(Color(nsColor: .textBackgroundColor))
+    }.padding(.vertical, 10)
+  }
+
+  private var visibleLogText: String {
+    detailedLogTab ? activeLogText : miohSimpleLog(activeLogText)
   }
 
   private var activeLogText: String {
@@ -5067,7 +6371,7 @@ struct ContentView: View {
       } else {
         Button(
           action: {
-            if cluster.useForExport && cluster.role == .coordinator {
+            if !runner.sceneMode && cluster.useForExport && cluster.role == .coordinator {
               cluster.startExport(using: runner)
             } else if !runner.overwrite, let existing = runner.existingOutputFile {
               replaceOutputCandidate = existing
@@ -5091,13 +6395,95 @@ struct ContentView: View {
             Text(String(format: L("「%@」は既に存在します。置き換えますか？"), output.lastPathComponent))
           }
           .disabled(
-            cluster.useForExport && cluster.role == .coordinator
+            !runner.sceneMode && cluster.useForExport && cluster.role == .coordinator
               ? !cluster.canStartExport(runner: runner)
               : (!runner.canStart
                 || (cluster.role == .worker && cluster.serviceActive))
           )
       }
     }.padding(.horizontal, 20).frame(height: 58)
+  }
+
+  /// The switch and the only three values it gates (ROIRefineSceneEnhancer ignores them while it is off), so what the
+  /// switch covers can be read off the screen. Quality presets leave all of this alone; saved settings include it.
+  private var roiRefineOutputCorrectionFields: some View {
+    GroupBox("生成後の補正") {
+      VStack(alignment: .leading, spacing: 8) {
+        Toggle("生成後の補正を有効にする", isOn: $runner.roiRefineOutputCorrections)
+        Text(runner.roiRefineOutputCorrections
+          ? "オン：下の3項目を生成結果に適用します。"
+          : "オフ：下の3項目は適用せず、生成結果をそのまま使います。値は保持します。")
+          .font(.caption).foregroundStyle(.secondary)
+        // The mosaic-only model has no BasicVSR++ crop: its colour match follows the mosaic's block means and runs
+        // without the other corrections.
+        let mosaicOnlyColour = runner.restorationModel == mosaicOnlyRestorationModel
+        Toggle(mosaicOnlyColour ? "色合わせ（色味も明るさもモザイクのブロック平均）" : "色合わせ（色味はBasicVSR++、明るさはモザイク）",
+               isOn: $runner.roiRefineColourMatch)
+          .disabled(!runner.roiRefineOutputCorrections && !mosaicOnlyColour)
+        Group {
+          integerSliderField("なじませ範囲（1でなし）", value: $runner.swiftVRStabilizationRadius, range: 1...8, step: 1)
+          doubleSliderField("揺らぎ低減（0でなし）", value: $runner.swiftVRTemporalFilter, range: 0...1, step: 0.05)
+        }
+        .disabled(!runner.roiRefineOutputCorrections)
+        Text("色合わせはフレームごとに、色味をBasicVSR++の結果へ細かく、明るさを元のモザイクへブロックより大きな範囲で合わせます。なじませ範囲は前後のフレームのうち似ている所だけを混ぜます。揺らぎ低減はAppleの時間方向ノイズ除去です。")
+          .font(.caption).foregroundStyle(.secondary)
+        Text("品質プリセットはこの欄を変更しません。保存した設定にはこの欄も含まれます。枠のなめらかさ、強度、ROI Distillはこのスイッチの影響を受けません。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  /// Guidance for a structure-guide pack, shown for Sulphur 2 restoration and for ROI Refine with such a pack.
+  private var roiRefineUserOptionFields: some View {
+    DisclosureGroup("ROI Refine 個別設定") {
+      Picker("生成方式", selection: $runner.roiRefinePreserveRestoration) {
+        Text("復元結果を保って仕上げる").tag(true)
+        Text("従来の描き直し").tag(false)
+      }
+      doubleSliderField("描き直しのノイズ上限", value: $runner.roiRefineMaximumNoiseSigma, range: 0.1...1, step: 0.05)
+      Text("復元を保つ方式では、BasicVSR++の復元結果を土台にし、形状ガイドを保ってマスク内だけを仕上げます。指定した上限以下のノイズに対応する後半ステップを使うため、実行回数が指定ステップ数より少なくなることがあります。実際の回数はログに表示します。")
+        .font(.caption).foregroundStyle(.secondary)
+      doubleSliderField("窓内のノイズ相関", value: $runner.roiRefineTemporalNoiseCorrelation, range: 0...0.99, step: 0.01)
+      LabeledContent("シード") { TextField("", value: $runner.roiRefineSeed, format: .number.grouping(.never)).frame(width: 130) }
+      Text("生成のランダムな出発点です。同じ設定・同じシードなら同じ映像になります。気に入った結果が出たシードを控えておけます。")
+        .font(.caption).foregroundStyle(.secondary)
+      integerSliderField("窓を進めるフレーム数（0で自動）", value: $runner.roiRefineOverlapHop, range: 0...max(8, runner.roiRefineWindowFrames - 9), step: 8)
+      Text("窓の重なりがオンのときに使います。引き継ぎフレーム数は、窓の重なりがオフのときに使います。")
+        .font(.caption).foregroundStyle(.secondary)
+      integerSliderField("Distillを重ねる最小ROIサイズ", value: $runner.roiRefineDistillMinimumCrop, range: 0...4096, step: 32)
+      Toggle("メモリ優先（処理レーンを1に制限）", isOn: $runner.roiRefineMemoryFirst)
+      integerSliderField("MLXキャッシュ上限（MiB）", value: $runner.roiRefineMLXCacheMiB, range: 0...8192, step: 128)
+      integerSliderField("読み込みバッファ上限（フレーム）", value: $runner.roiRefineRingCapacity, range: 1...240, step: 1)
+      Toggle("参照に揃えたVAE計算", isOn: $runner.roiRefineAlignedVAE)
+      Toggle("モザイクから離れたトークンを外す（速い）", isOn: $runner.roiRefinePruneTokens)
+      Text("オフ：窓の全体を描きます（遅くなります）。オン：パックの設定どおり、モザイクの周り以外を計算から外します。")
+        .font(.caption).foregroundStyle(.secondary)
+      Picker("MXFP8の計算タイル", selection: $runner.roiRefineTensorOpsTile) {
+        Text("自動（推奨）").tag("auto")
+        Text("32×32").tag("32")
+        Text("64×64").tag("64")
+      }
+      Text("パックに含まれる機能を使用します。大きい窓には対応する定数が必要です。STG非対応のパックではSTGは使用できません。")
+        .font(.caption).foregroundStyle(.secondary)
+    }
+  }
+
+  @ViewBuilder private var structureGuideGuidanceFields: some View {
+    Toggle("窓を重ねる", isOn: $runner.roiRefineOverlapWindows)
+    Text(runner.roiRefineOverlapWindows
+      ? "指定した間隔で窓を進め、重なりを毎ステップ平均します（\(runner.roiRefineWindowFrames)フレーム窓は\((runner.roiRefineOverlapHop > 0 ? min(runner.roiRefineOverlapHop, runner.roiRefineWindowFrames - 9) : RestorationRunner.structureGuideWindowHop(windowFrames: runner.roiRefineWindowFrames)))フレームずつ進む）。窓を密に重ねると処理時間が延びます。"
+      : "前の窓の最後のフレームを引き継いでつなぎます。")
+      .font(.caption)
+      .foregroundStyle(.secondary)
+    doubleSliderField("CFG", value: $runner.roiRefineCFGScale, range: 1...5, step: 0.5)
+    doubleSliderField("STG（0でオフ）", value: $runner.roiRefineSTGScale, range: 0...3, step: 0.5)
+      .disabled(!runner.activeStructureGuidePackSupportsSTG)
+    doubleSliderField("ガイダンス補正", value: $runner.roiRefineGuidanceRescale, range: 0...1, step: 0.05)
+    Text(runner.activeStructureGuidePackSupportsSTG
+      ? "標準は CFG 1・STG 1・補正 0.7。STG を 0 にすると処理時間が 4 分の 1 ほど短くなり、生成結果は変わります。CFG を 1 より上げると生成の回数が増え、処理時間も延びます。"
+      : "このパックは STG に対応していないため、STG は 0 で実行します。標準は CFG 1・補正 0.7。")
+      .font(.caption)
+      .foregroundStyle(.secondary)
   }
 
   private func doubleField(_ title: String, value: Binding<Double>) -> some View {

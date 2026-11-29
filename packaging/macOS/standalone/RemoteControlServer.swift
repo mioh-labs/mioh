@@ -752,6 +752,12 @@ final class RemoteControlServer: ObservableObject {
         runner.restorationModelAvailability(model, engine: $0)
       }
     }
+    let previewRestorationModels = runner.previewRestorationModels.map {
+      let model = $0
+      return modelOption(model) {
+        runner.restorationModelAvailability(model, engine: $0)
+      }
+    }
     let detectionModels = runner.detectionModels.map {
       let model = $0
       return modelOption(model) {
@@ -792,19 +798,25 @@ final class RemoteControlServer: ObservableObject {
       "encodingPresets": runner.encodingPresets,
       "restorationModels": restorationModels,
       "detectionModels": detectionModels,
-      "previewRestorationModels": restorationModels,
+      "previewRestorationModels": previewRestorationModels,
       "previewDetectionModels": previewDetectionModels,
       "roiEnhancers": runner.enhancerModels,
       "roiEnhancerModels": roiModels,
       "roiRefineWindowSides": [
+        ["value": 256, "label": "256px"],
         ["value": 384, "label": "384px"],
         ["value": 512, "label": "512px"],
+        ["value": 768, "label": "768px"],
         ["value": 1024, "label": "1024px"],
       ],
       "roiRefineContinuationFrames": [
+        ["value": 0, "label": "なし"],
         ["value": 1, "label": "1フレーム"],
         ["value": 9, "label": "9フレーム"],
+        ["value": 17, "label": "17フレーム"],
       ],
+      "roiRefineWindowFrames": [33, 65, 89, 121].map { ["value": $0, "label": "\($0)"] },
+      "roiRefineTensorOpsTiles": ["auto", "32", "64"],
       "roiRefineSteps": (1...8).map { ["value": $0, "label": "\($0)"] },
       "frameRates": runner.frameRateOptions.map {
         [
@@ -1027,15 +1039,30 @@ final class RemoteControlServer: ObservableObject {
       (0...1).contains(value.swiftVRTemporalFilter ?? 1),
       (1...8).contains(value.swiftVRStabilizationRadius ?? 1),
       (0...30).contains(value.swiftVRFrameSmoothing ?? 15),
-      [384, 512, 1024].contains(value.roiRefineWindowSide ?? 512),
-      [1, 9].contains(value.roiRefineContinuationFrames ?? 9),
+      [256, 384, 512, 768, 1024].contains(value.roiRefineWindowSide ?? 512),
+      [0, 1, 9, 17].contains(value.roiRefineContinuationFrames ?? 9),
       (1...8).contains(value.roiRefineSteps ?? 2),
+      [33, 65, 89, 121].contains(value.roiRefineWindowFrames ?? 33),
+      (value.roiRefineCFGScale ?? 1).isFinite, (1...5).contains(value.roiRefineCFGScale ?? 1),
+      (value.roiRefineSTGScale ?? 1).isFinite, (0...3).contains(value.roiRefineSTGScale ?? 1),
+      (value.roiRefineGuidanceRescale ?? 0.7).isFinite, (0...1).contains(value.roiRefineGuidanceRescale ?? 0.7),
+      (value.roiRefineTemporalNoiseCorrelation ?? 0).isFinite,
+      (0...0.99).contains(value.roiRefineTemporalNoiseCorrelation ?? 0),
+      (0...2_147_483_647).contains(value.roiRefineSeed ?? 42),
+      (value.roiRefineMaximumNoiseSigma ?? 0.5).isFinite,
+      (0.1...1).contains(value.roiRefineMaximumNoiseSigma ?? 0.5),
+      (0...8192).contains(value.roiRefineMLXCacheMiB ?? 256),
+      (1...240).contains(value.roiRefineRingCapacity ?? 8),
+      (0...4096).contains(value.roiRefineDistillMinimumCrop ?? 512),
+      (0...((value.roiRefineWindowFrames ?? 33) - 9)).contains(value.roiRefineOverlapHop ?? 0),
+      (value.roiRefineOverlapHop ?? 0) % 8 == 0,
+      ["auto", "32", "64"].contains(value.roiRefineTensorOpsTile ?? "auto"),
       (0...1_024).contains(value.roiEnhancerTile),
       runner.detectionModels.contains(value.detectionModel),
       (0...300).contains(value.detectionEmptyLookahead),
       (0...8).contains(value.detectionMaskReuseSkipFrames ?? 0),
       value.previewBufferLimit.isFinite, (1...60).contains(value.previewBufferLimit),
-      runner.restorationModels.contains(value.previewRestorationModel ?? ""),
+      runner.previewRestorationModels.contains(value.previewRestorationModel ?? ""),
       runner.previewDetectionModels.contains(value.previewDetectionModel ?? ""),
       PreviewHLSQuality(rawValue: value.previewHLSQuality ?? "") != nil,
       ["perDetection", "labelField"].contains(value.multiMosaicMode ?? "perDetection"),
@@ -2502,9 +2529,9 @@ private enum RemoteControlHTML {
         ['セグメント',[['noSplit','分割しない','bool'],['useSegmentCount','分割方法','boolSelect'],['segmentCount','分割数','number',1,128,1],['segmentDuration','長さ（秒）','number',10,3600,10],['mergeEncoder','結合エンコーダー','text'],['deleteSegments','処理済みセグメントを削除','bool'],['keepTemp','一時ファイルを保持','bool'],['forceSplit','強制的に再分割','bool']]]
       ]],
       ['restoration',[
-        ['モデル',[['restorationModel','復元モデル','select','restorationModels'],['customRestorationModel','モデルパス','modelValue'],['useMaxClipLength','最大クリップ長を指定','bool'],['maxClipLength','最大クリップ長','number',1,180,1],['useRestoreMaxFrames','復元チャンク数を指定','bool'],['restoreMaxFrames','復元チャンク数','number',-1,180,1],['restoreTemporalOverlap','Temporal overlap','number',0,120,1],['restoreCrossfade','クロスフェードを有効化','bool']]],
+        ['モデル',[['restorationModel','復元モデル','select','restorationModels'],['customRestorationModel','モデルパス','modelValue'],['sulphurRestorationPack','Sulphur 2構造ガイドパック','modelValue'],['useMaxClipLength','最大クリップ長を指定','bool'],['maxClipLength','最大クリップ長','number',1,180,1],['useRestoreMaxFrames','復元チャンク数を指定','bool'],['restoreMaxFrames','復元チャンク数','number',-1,180,1],['restoreTemporalOverlap','Temporal overlap','number',0,120,1],['restoreCrossfade','クロスフェードを有効化','bool']]],
         ['合成',[['sharpenStrength','シャープ','range',0,5,0.05],['detailBoost','ディテール','range',0,1,0.05],['blendFeather','境界フェザー','range',0,3,0.05],['restoreMaskOnly','モザイク部分だけ貼り戻す','bool'],['textureMix','テクスチャ','range',0,1,0.01],['smoothStrength','スムージング','range',0,1,0.05],['effectUpscale','エフェクト倍率','number',1,4,1]]],
-        ['ROIエンハンサー',[['roiEnhancer','方式','select','roiEnhancers'],['roiEnhancerModel','モデル','roiModel'],['roiRefineFastMode','高速モード（384px・引き継ぎ1）','bool'],['roiRefineWindowSide','内部計算の最大サイズ','numberSelect','roiRefineWindowSides'],['roiRefineContinuationFrames','窓間の引き継ぎ','numberSelect','roiRefineContinuationFrames'],['roiRefineSteps','ステップ数','numberSelect','roiRefineSteps'],['roiRefineDistill','大きいROIにDistillを重ねる','bool'],['roiEnhancerScale','倍率','number',1,8,1],['roiEnhancerStrength','強度','range',0,1,0.05],['swiftVRFrameSmoothing','枠のなめらかさ','number',0,30,1],['swiftVRStabilizationRadius','なじませ範囲','number',1,8,1],['swiftVRTemporalFilter','揺らぎ低減','range',0,1,0.05],['roiEnhancerTile','タイル','number',0,1024,32]]]
+        ['ROIエンハンサー',[['roiEnhancer','方式','select','roiEnhancers'],['roiEnhancerModel','モデル','roiModel'],['roiRefineWindowSide','内部計算の最大サイズ','numberSelect','roiRefineWindowSides'],['roiRefineContinuationFrames','窓間の引き継ぎ','numberSelect','roiRefineContinuationFrames'],['roiRefineSteps','ステップ数','numberSelect','roiRefineSteps'],['roiRefineWindowFrames','窓の長さ','numberSelect','roiRefineWindowFrames'],['roiRefineOverlapWindows','窓を重ねる','bool'],['roiRefineOverlapHop','窓を進めるフレーム数（0で自動）','number',0,232,8],['roiRefineCFGScale','CFG','range',1,5,0.5],['roiRefineSTGScale','STG（0でオフ）','range',0,3,0.5],['roiRefineGuidanceRescale','ガイダンス補正','range',0,1,0.05],['roiRefinePreserveRestoration','復元結果を保って仕上げる','bool'],['roiRefineMaximumNoiseSigma','描き直しのノイズ上限','range',0.1,1,0.05],['roiRefineOutputCorrections','生成後の補正','bool'],['roiRefineColourMatch','色味はBasicVSR++、明るさはモザイクに合わせる','bool'],['roiRefineTemporalNoiseCorrelation','窓内のノイズ相関','range',0,0.99,0.01],['roiRefineSeed','シード','number',0,2147483647,1],['roiRefineMemoryFirst','メモリ優先','bool'],['roiRefineMLXCacheMiB','MLXキャッシュ上限（MiB）','number',0,8192,128],['roiRefineRingCapacity','読み込みバッファ上限','number',1,240,1],['roiRefineAlignedVAE','参照に揃えたVAE計算','bool'],['roiRefinePruneTokens','モザイクから離れたトークンを外す（速い）','bool'],['roiRefineTensorOpsTile','MXFP8の計算タイル','select','roiRefineTensorOpsTiles'],['roiRefineDistillMinimumCrop','Distillを重ねる最小ROIサイズ','number',0,4096,32],['roiRefineDistill','大きいROIにDistillを重ねる','bool'],['roiEnhancerScale','倍率','number',1,8,1],['roiEnhancerStrength','強度','range',0,1,0.05],['swiftVRFrameSmoothing','枠のなめらかさ','number',0,30,1],['swiftVRStabilizationRadius','なじませ範囲','number',1,8,1],['swiftVRTemporalFilter','揺らぎ低減','range',0,1,0.05],['roiEnhancerTile','タイル','number',0,1024,32]]]
       ]],
       ['detection',[
         ['検出モデル',[['detectionModel','モデル','select','detectionModels'],['customDetectionModel','モデルパス','modelValue'],['detectionEmptyLookahead','無検出時の判定間隔','number',0,300,1],['detectionMaskReuseSkipFrames','検出後スキップ','number',0,8,1],['detectFaceMosaics','顔モザイクを検出','bool'],['exportDetectionMasks','検出マスクをJSONに保存（学習用）','bool']]],
@@ -2529,8 +2556,8 @@ private enum RemoteControlHTML {
     ];
     function optionsFor(spec){const values=spec[2]==='roiModel'?(config.options.roiEnhancerModels[config.settings.roiEnhancer]||[]):(config.options[spec[3]]||[]),engine=config.settings.restorationEngine||'native';return values.map(x=>{if(typeof x==='string')return{value:x,label:x,available:true,reason:''};const state=x.availabilityByEngine?.[engine]||x;return{value:x.id||x.value,label:x.label||x.id,available:state.available!==false,reason:state.reason||''}})}
     function isCustom(value){return value==='カスタム'||value==='custom'}
-    function fieldVisible(key){const s=config.settings;switch(key){case'restorationEngine':case'device':case'fp16':case'autoOptimize':case'parallelWorkers':case'executor':case'mergeEncoder':case'customRestorationModel':case'customDetectionModel':case'previewCustomRestorationModel':case'previewCustomDetectionModel':return false;case'nativeParallelWorkers':case'detectionMaskReuseSkipFrames':case'previewRestorationModel':case'previewDetectionModel':return true;case'maxClipLength':return Boolean(s.useMaxClipLength);case'restoreMaxFrames':return Boolean(s.useRestoreMaxFrames);case'roiEnhancerModel':return s.roiEnhancer!=='none';case'roiRefineFastMode':case'roiRefineWindowSide':case'roiRefineContinuationFrames':case'roiRefineSteps':case'roiRefineDistill':return s.roiEnhancer==='roi-refine';case'encodingPreset':return s.encodingMode==='preset';case'encoder':return s.encodingMode==='custom';case'segmentCount':return Boolean(s.useSegmentCount);case'segmentDuration':return !s.useSegmentCount;case'mpsMemoryFraction':return Boolean(s.useMPSMemoryFraction);default:return true}}
-    function fieldDisabled(key){const s=config.settings;if(['useSegmentCount','segmentCount','segmentDuration','forceSplit'].includes(key)&&s.noSplit)return true;if(['roiEnhancerScale','roiEnhancerStrength','roiEnhancerTile'].includes(key)&&s.roiEnhancer==='none')return true;if(['swiftVRTemporalFilter','swiftVRStabilizationRadius','swiftVRFrameSmoothing'].includes(key)&&s.roiEnhancer==='none')return true;if(['roiRefineWindowSide','roiRefineContinuationFrames'].includes(key)&&s.roiRefineFastMode)return true;if(key==='quality'&&!s.useQuality)return true;if(key==='qmin'&&!s.useQMin)return true;if(key==='qmax'&&!s.useQMax)return true;if(['fps','fpsDenominator'].includes(key)&&!s.useFPS)return true;if(key==='preFPSConversion'&&!s.useFPS)return true;return false}
+    function fieldVisible(key){const s=config.settings;if(key.startsWith('roiRefine')&&key!=='roiRefineDistill')return s.roiEnhancer==='roi-refine'||s.restorationModel==='sulphur2-structure-guide-v4-coreai';switch(key){case'restorationEngine':case'device':case'fp16':case'autoOptimize':case'parallelWorkers':case'executor':case'mergeEncoder':case'customRestorationModel':case'customDetectionModel':case'previewCustomRestorationModel':case'previewCustomDetectionModel':return false;case'nativeParallelWorkers':case'detectionMaskReuseSkipFrames':case'previewRestorationModel':case'previewDetectionModel':return true;case'sulphurRestorationPack':return s.restorationModel==='sulphur2-structure-guide-v4-coreai';case'maxClipLength':return Boolean(s.useMaxClipLength);case'restoreMaxFrames':return Boolean(s.useRestoreMaxFrames);case'roiEnhancerModel':return s.roiEnhancer!=='none';case'roiRefineFastMode':case'roiRefineWindowSide':case'roiRefineContinuationFrames':case'roiRefineSteps':return s.roiEnhancer==='roi-refine'||s.restorationModel==='sulphur2-structure-guide-v4-coreai';case'roiRefineDistill':return s.roiEnhancer==='roi-refine';case'encodingPreset':return s.encodingMode==='preset';case'encoder':return s.encodingMode==='custom';case'segmentCount':return Boolean(s.useSegmentCount);case'segmentDuration':return !s.useSegmentCount;case'mpsMemoryFraction':return Boolean(s.useMPSMemoryFraction);default:return true}}
+    function fieldDisabled(key){const s=config.settings,integrated=s.restorationModel==='sulphur2-structure-guide-v4-coreai';if(['useSegmentCount','segmentCount','segmentDuration','forceSplit'].includes(key)&&s.noSplit)return true;if(['roiEnhancerScale','roiEnhancerStrength','roiEnhancerTile'].includes(key)&&s.roiEnhancer==='none')return true;if(['swiftVRTemporalFilter','swiftVRStabilizationRadius','swiftVRFrameSmoothing'].includes(key)&&s.roiEnhancer==='none'&&!integrated)return true;if(key==='quality'&&!s.useQuality)return true;if(key==='qmin'&&!s.useQMin)return true;if(key==='qmax'&&!s.useQMax)return true;if(['fps','fpsDenominator'].includes(key)&&!s.useFPS)return true;if(key==='preFPSConversion'&&!s.useFPS)return true;return false}
     const dependencyKeys=new Set(['restorationModel','detectionModel','useMaxClipLength','useRestoreMaxFrames','roiEnhancer','roiRefineFastMode','encodingMode','useSegmentCount','noSplit','useQuality','useQMin','useQMax','useFPS','useMPSMemoryFraction','previewRestorationModel','previewDetectionModel','previewRealtimeOptimization']);
     function changed(key,value){config.settings[key]=value;if(key==='roiEnhancer')config.settings.roiEnhancerModel='';if(dependencyKeys.has(key))renderSettings();$('modelName').textContent=config.settings.restorationModel||'復元モデル未選択'}
     function sectionNote(tab,title){const s=config.settings;if(tab==='basic'&&title==='実行')return'FP16 / Apple Silicon自動最適化で、デコードから書き出しまでを1つのSwiftプロセスで実行します。';if(tab==='processing'&&title==='並列処理')return'Swiftネイティブの自動段階並列を使用します。';if(tab==='processing'&&title==='セグメント'&&s.noSplit)return'元動画をsegmentsへコピーせず、そのまま1本で処理します。';if(tab==='output'&&title==='FFmpeg詳細設定')return'例: -pix_fmt yuv420p10le -profile:v main10 -b:v 20M';if(tab==='playback'&&title==='再生設定'&&s.previewRealtimeOptimization)return'復元は維持し、再生中は合成パラメータとROIエンハンサーを完全バイパスします。';return''}

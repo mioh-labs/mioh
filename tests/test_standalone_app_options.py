@@ -298,6 +298,16 @@ class StandaloneAppOptionTests(unittest.TestCase):
         self.assertIn('RealtimePlayerView(controller: player, runner: runner)', app)
         self.assertIn('.tabItem { Label("再生", systemImage: "play.rectangle") }', app)
 
+    def test_native_export_stop_retires_resident_ltx_process_group(self):
+        app = APP_SOURCE.read_text()
+        pipeline = (ROOT / "packaging/macOS/standalone/NativePreviewPipeline.swift").read_text()
+
+        self.assertIn("_ = setpgid(0, 0)", pipeline)
+        self.assertIn("let usesResidentLTX = isIntegratedPackRestoration(restorationModel)", app)
+        self.assertIn("terminateNativeProcessGroup(process)", app)
+        self.assertIn("kill(-processIdentifier, SIGTERM)", app)
+        self.assertIn("kill(-processIdentifier, SIGKILL)", app)
+
     def test_realtime_video_can_move_to_one_synchronized_independent_window(self):
         player = PLAYER_SOURCE.read_text()
 
@@ -1027,7 +1037,7 @@ class StandaloneAppOptionTests(unittest.TestCase):
         pipeline = NATIVE_PIPELINE_SOURCE.read_text()
 
         # Both backends resolve to the same fixed-shape RF-DETR contract. The
-        # Core ML medium model is also available to Universal and preview.
+        # The Core ML medium model is available to the dedicated preview.
         self.assertIn('if base == "jasna-v6" || base == "jasna-v6-large"', app)
         self.assertIn('"rfdetr-v6-576-fp32"', app)
         self.assertIn('"rfdetr-v6-large-768-fp32"', app)
@@ -1044,6 +1054,12 @@ class StandaloneAppOptionTests(unittest.TestCase):
             pipeline,
         )
         self.assertIn('config.detectionBackend == "rfdetr"', pipeline)
+        self.assertIn('#if !MIOH_PORTABLE_COREAI\n/// Native RF-DETR Seg adapter', pipeline)
+        self.assertIn(
+            'config.detectionBackend == "rfdetr" {\n#if MIOH_PORTABLE_COREAI\n'
+            '      throw NativePreviewError.invalidConfiguration("Unsupported detection backend")',
+            pipeline,
+        )
         self.assertIn('MLFeatureValue(multiArray: input)', pipeline)
         self.assertIn('shape: [1, 3, resolution, resolution]', pipeline)
         self.assertIn('scalarType: .float32', pipeline)
@@ -1234,36 +1250,242 @@ class StandaloneAppOptionTests(unittest.TestCase):
         self.assertIn("@Published var roiRefineWindowSide = 512", source)
         self.assertIn("@Published var roiRefineContinuationFrames = 9", source)
         self.assertIn("@Published var roiRefineFastMode = false", source)
-        self.assertIn("roiRefineFastMode ? 384 : roiRefineWindowSide", source)
-        self.assertIn("roiRefineFastMode ? 1 : roiRefineContinuationFrames", source)
-        self.assertIn('Toggle("高速モード（384px・引き継ぎ1）"', source)
+        self.assertNotIn("roiRefineFastMode ? 384 : roiRefineWindowSide", source)
+        self.assertNotIn("roiRefineFastMode ? 1 : roiRefineContinuationFrames", source)
+        self.assertNotIn('高速プリセット', source)
         self.assertIn('Picker("内部計算の最大サイズ"', source)
         self.assertIn('Picker("窓間の引き継ぎ"', source)
-        self.assertIn(".disabled(runner.roiRefineFastMode)", source)
-        self.assertIn('roiEnhancer == "roi-refine"\n      ? 1', source)
+        self.assertNotIn(".disabled(runner.roiRefineFastMode)", source)
+        self.assertIn('usesSulphurRestoration || roiEnhancer == "roi-refine"', source)
         self.assertIn("config.roiRefineMaximumWindowSide ?? 512", pipeline)
         self.assertIn("config.roiRefineConditionFrames ?? 9", pipeline)
-        self.assertNotIn("maximumWindowSide <= 256", enhancer)
+        self.assertIn("maximumWindowSide <= 256", enhancer)
         self.assertIn("maximumWindowSide <= 384 ? 384 : 512", enhancer)
-        self.assertNotIn('Text("256px").tag(256)', source)
-        self.assertIn("savedWindowSide == 256 ? 384", source)
-        self.assertIn("[384, 512, 1024].contains(value.roiRefineWindowSide ?? 512)", remote)
-        self.assertIn("maximumWindowSide >= 1024 && cropSide > 512 ? 1024 : 512", enhancer)
+        self.assertIn('Text("256px").tag(256)', source)
+        self.assertIn("[256, 384, 512, 768, 1024].contains(savedWindowSide)", source)
+        self.assertIn("[256, 384, 512, 768, 1024].contains(value.roiRefineWindowSide ?? 512)", remote)
+        self.assertIn("cropSide > 512 ? max(512, maximumWindowSide) : 512", enhancer)
         self.assertIn('"maximumWindowSide": maximumWindowSide', enhancer)
         self.assertIn('"LTX_ROI_CONDITION_FRAMES": String(conditionFrames)', enhancer)
-        self.assertIn("['roiRefineFastMode','高速モード（384px・引き継ぎ1）','bool']", remote)
+        self.assertNotIn("['roiRefineFastMode','高速モード（384px・引き継ぎ1）','bool']", remote)
         self.assertIn("['roiRefineWindowSide','内部計算の最大サイズ','numberSelect','roiRefineWindowSides']", remote)
         self.assertIn("['roiRefineContinuationFrames','窓間の引き継ぎ','numberSelect','roiRefineContinuationFrames']", remote)
         self.assertIn("type==='numberSelect'?Number(control.value):control.value", remote)
-        self.assertIn("['roiRefineWindowSide','roiRefineContinuationFrames'].includes(key)&&s.roiRefineFastMode", remote)
-        self.assertIn("@Published var roiRefineSteps = 2", source)
-        self.assertIn('roiRefineSteps: roiEnhancer == "roi-refine" ? roiRefineSteps : nil', source)
+        self.assertNotIn("['roiRefineWindowSide','roiRefineContinuationFrames'].includes(key)&&s.roiRefineFastMode", remote)
+        self.assertIn("@Published var roiRefineSteps = 4", source)
+        self.assertIn('? supportedROIRefineSteps(packPath: nativeEnhancer?.url.path) : nil', source)
         self.assertIn('Picker("ステップ数", selection: $runner.roiRefineSteps)', source)
         self.assertIn("min(max(snapshot.roiRefineSteps ?? 2, 1), 8)", source)
         self.assertIn("steps: config.roiRefineSteps ?? 2", pipeline)
         self.assertIn('"steps": steps', enhancer)
         self.assertIn("['roiRefineSteps','ステップ数','numberSelect','roiRefineSteps']", remote)
         self.assertIn("(1...8).contains(value.roiRefineSteps ?? 2)", remote)
+
+    def test_roi_refine_direct_demosaic_pack_uses_original_roi(self):
+        pipeline = NATIVE_PIPELINE_SOURCE.read_text()
+        enhancer = (
+            ROOT / "packaging/macOS/standalone/ROIRefineSceneEnhancer.swift"
+        ).read_text()
+
+        self.assertIn('manifest?["inputMode"] as? String == "original-mosaic"', enhancer)
+        self.assertIn("let usesOriginalInput: Bool", enhancer)
+        self.assertIn(
+            "let exposesOriginalInput = roiEnhancer != nil || roiRefiner?.usesOriginalInput == true",
+            pipeline,
+        )
+        self.assertIn(
+            "let directInput = roiRefiner.usesOriginalInput ? originalInput : restored",
+            pipeline,
+        )
+        self.assertIn(
+            "let base = roiRefiner.usesOriginalInput ? directBase : restoredBase",
+            pipeline,
+        )
+
+    def test_roi_refine_colour_match_can_be_switched_off(self):
+        pipeline = NATIVE_PIPELINE_SOURCE.read_text()
+        enhancer = (
+            ROOT / "packaging/macOS/standalone/ROIRefineSceneEnhancer.swift"
+        ).read_text()
+
+        self.assertIn("let roiRefineColourMatch: Bool?", pipeline)
+        self.assertIn("colourMatch: config.roiRefineColourMatch ?? true", pipeline)
+        self.assertIn("if let frames = refined, roiRefiner.colourMatch {", pipeline)
+        self.assertIn("colourMatch: Bool = true", enhancer)
+
+    def test_roi_refine_window_length_reaches_the_server(self):
+        pipeline = NATIVE_PIPELINE_SOURCE.read_text()
+        enhancer = (
+            ROOT / "packaging/macOS/standalone/ROIRefineSceneEnhancer.swift"
+        ).read_text()
+
+        self.assertIn("let roiRefineWindowFrames: Int?", pipeline)
+        self.assertIn("windowFrames: config.roiRefineWindowFrames ?? 33", pipeline)
+        self.assertIn('"LTX_ROI_WINDOW_FRAMES": String(windowFrames),', enhancer)
+        self.assertIn('pack.appendingPathComponent("constants-f\\(self.windowFrames)")', enhancer)
+
+    def test_roi_refine_guidance_reaches_the_server(self):
+        pipeline = NATIVE_PIPELINE_SOURCE.read_text()
+        enhancer = (
+            ROOT / "packaging/macOS/standalone/ROIRefineSceneEnhancer.swift"
+        ).read_text()
+
+        self.assertIn("let roiRefineCFGScale: Float?", pipeline)
+        self.assertIn(
+            "guidance: (config.roiRefineCFGScale ?? 1, config.roiRefineSTGScale ?? 0, "
+            "config.roiRefineGuidanceRescale ?? 0)",
+            pipeline,
+        )
+        self.assertIn('"LTX_ROI_CFG_SCALE": String(guidance.cfg),', enhancer)
+        self.assertIn('"LTX_ROI_STG_SCALE": String(guidance.stg),', enhancer)
+        self.assertIn('"LTX_ROI_GUIDANCE_RESCALE": String(guidance.rescale),', enhancer)
+
+    def test_roi_refine_stg_can_be_switched_off_from_both_interfaces(self):
+        app = (ROOT / "packaging/macOS/standalone/MiohApp.swift").read_text()
+        remote = (ROOT / "packaging/macOS/standalone/RemoteControlServer.swift").read_text()
+
+        self.assertIn(
+            'doubleSliderField("STG（0でオフ）", value: $runner.roiRefineSTGScale, range: 0...3, step: 0.5)',
+            app,
+        )
+        self.assertIn("['roiRefineSTGScale','STG（0でオフ）','range',0,3,0.5]", remote)
+
+    def test_roi_refine_structure_guide_pack_sends_mosaic_and_basicvsrpp_guide(self):
+        pipeline = NATIVE_PIPELINE_SOURCE.read_text()
+        enhancer = (
+            ROOT / "packaging/macOS/standalone/ROIRefineSceneEnhancer.swift"
+        ).read_text()
+
+        self.assertIn('manifest?["inputMode"] as? String == "structure-guide"', enhancer)
+        self.assertIn("var structureGuideInputSide: Int { max(512, maximumWindowSide) }", enhancer)
+        self.assertIn('request["structureGuide"] = guideURL.path', enhancer)
+        self.assertIn("(structureGuide != nil) == usesStructureGuide", enhancer)
+        # the original crop comes from the source frame at the canvas side, not from the 256px BasicVSR++ grid
+        self.assertIn("? Self.sourceGridView(", pipeline)
+        self.assertIn("let refinerGuide = roiRefiner.usesStructureGuide ? refinerReframed : nil", pipeline)
+        self.assertIn(
+            "restored: refinerInput, restoredSide: refinerInputSide, structureGuide: refinerGuide,", pipeline)
+
+    def test_mosaic_only_restoration_model_runs_without_basicvsrpp(self):
+        source = APP_SOURCE.read_text()
+        pipeline = (ROOT / "packaging/macOS/standalone/NativePreviewPipeline.swift").read_text()
+        # the model, its label, and its place in the picker (without "coreai" in the id, so cluster workers never advertise it)
+        self.assertIn('private let mosaicOnlyRestorationModel = "sulphur2-mosaic-only-v1"', source)
+        self.assertNotIn("coreai", 'sulphur2-mosaic-only-v1')
+        self.assertIn("Sulphur 2 モザイクのみ生成復元（BasicVSRなし）", source)
+        self.assertIn('"basicvsrpp-v1.2-coreai", "basicvsrpp-v1.2-coreai-variable",\n      mosaicOnlyRestorationModel,', source)
+        self.assertIn("identifier == sulphurStructureGuideRestorationModel || identifier == mosaicOnlyRestorationModel", source)
+        # it behaves like the integrated Sulphur route: enhancer off, the pack is the restoration stage
+        self.assertIn("if isIntegratedPackRestoration(model) {\n      selectROIEnhancer(\"none\")", source)
+        self.assertIn("if isIntegratedPackRestoration(restorationModel) { roiEnhancer = \"none\" }", source)
+        # no BasicVSR++ asset or runner is needed: the "runner" is a marker the pipeline turns into a pass-through
+        self.assertIn("case mosaicOnlyRestorationModel:\n      // no restoration model at all", source)
+        self.assertIn("return (models, nil, passthroughRestorationRunner)", source)
+        self.assertIn("guard usesPassthroughRestoration || FileManager.default.isExecutableFile(", source)
+        self.assertIn("restorationRunner: restorationRunnerPath,", source)
+        self.assertIn("if model == mosaicOnlyRestorationModel {\n      // no BasicVSR++ asset is needed", source)
+        self.assertIn("private final class PassthroughRestorer: NativeRestoring", pipeline)
+        self.assertIn("func restore(_ frames: [Float16], frameCount: Int) throws -> [Float16] { frames }", pipeline)
+        self.assertIn("if config.restorationRunner == passthroughRestorationRunnerName {\n        restorer = PassthroughRestorer()", pipeline)
+        # a pack with control maps makes them from the BasicVSR++ restoration, so it is refused
+        self.assertIn('return object["mapInjection"] != nil', source)
+        self.assertIn("restorationModel == mosaicOnlyRestorationModel, packHasMapInjection(pack)", source)
+        # the cluster only advertises ids that contain "coreai"
+        cluster = (ROOT / "packaging/macOS/standalone/MiohClusterController.swift").read_text()
+        self.assertIn('$0.contains("coreai")', cluster)
+
+    def test_generation_noise_follows_the_videos_time_and_the_log_names_the_seed(self):
+        app = APP_SOURCE.read_text()
+        pipeline = (ROOT / "packaging/macOS/standalone/NativePreviewPipeline.swift").read_text()
+        enhancer = (ROOT / "packaging/macOS/standalone/ROIRefineSceneEnhancer.swift").read_text()
+        # the app tells the server where each scene starts in the video
+        self.assertIn("noiseOffsetFrames: Int(", pipeline)
+        self.assertIn("detected[scene.frames[0].batchIndex].frame.ptsNanoseconds", pipeline)
+        self.assertIn('request["noiseOffset"] = max(0, noiseOffsetFrames)', enhancer)
+        self.assertIn("guideIsMosaic: config.restorationRunner == passthroughRestorationRunnerName", pipeline)
+        self.assertIn("original mosaic ROI only (BasicVSR++ not run; the guide is the mosaic itself)", enhancer)
+        self.assertIn("・シード\\(configuration.roiRefineSeed ?? 42)", app)
+        self.assertIn('"なし（窓を重ねるため）"', app)
+
+    def test_optional_roi_refine_server_uses_timeline_noise(self):
+        sources = ROOT / "build/ltx2-mac/ltx-video-swift-mlx/Sources"
+        if not sources.is_dir():
+            self.skipTest("requires a local ROI Refine server source checkout")
+        server = (sources / "LTXVideo/Pipeline/ROIRefineServer.swift").read_text()
+        core = (sources / "LTXVideo/Pipeline/ROIRefineCoreAI.swift").read_text()
+        command = (sources / "LTXVideoCLI/ROIRefineCommand.swift").read_text()
+        # the server draws every latent frame's noise from the seed and the frame's index in the whole video
+        self.assertIn("func roiTimelineNoise(seed: UInt64, first: Int, count: Int, plane: Int) -> MLXArray", core)
+        self.assertIn("MLXRandom.key(seed &* 0x9E37_79B9_7F4A_7C15 &+ UInt64(index))", core)
+        self.assertIn("let noiseOffset: Int?", command)
+        self.assertIn("noiseOffsetFrames: request.noiseOffset", command)
+        self.assertIn("sceneNoiseBaseLatent = Self.noiseTimelineEnabled ? noiseOffsetFrames.map { max(0, $0) / 8 } : nil", server)
+        self.assertIn('"LTX_ROI_NOISE_TIMELINE"', server)  # =0 turns it off
+        for path in ("blendedWindows", "chainedWindows"):
+            self.assertIn(f"private func {path}(", server)
+        self.assertEqual(server.count("initialNoise: windowNoise("), 2)  # blended and chained windows
+        self.assertIn("roiTimelineNoise(seed: seed, first: base, count: totalLatents, plane: plane)", server)
+
+    def test_mosaic_only_restoration_allows_long_clips_so_clip_joins_are_rare(self):
+        source = APP_SOURCE.read_text()
+        pipeline = (ROOT / "packaging/macOS/standalone/NativePreviewPipeline.swift").read_text()
+        self.assertIn("private let miohMaximumClipFrames = 180", source)  # BasicVSR++ models keep their limit
+        self.assertIn("private let miohMosaicOnlyMaximumClipFrames = 300", source)
+        self.assertIn("private let miohMosaicOnlyDefaultClipFrames = 121", source)
+        self.assertIn("private let miohMosaicOnlyTemporalOverlap = 33", source)
+        self.assertIn("private let miohMosaicOnlyWindowHop = 88", source)
+        self.assertIn("func applyMosaicOnlyTrainedShape() {", source)
+        self.assertIn("restoreTemporalOverlap = miohMosaicOnlyTemporalOverlap\n    roiRefineWindowFrames = 121\n    roiRefineOverlapWindows = true\n    roiRefineOverlapHop = miohMosaicOnlyWindowHop", source)
+        self.assertIn("if model == mosaicOnlyRestorationModel {\n      applyMosaicOnlyTrainedShape()", source)
+        self.assertIn("学習と同じ設定にする（窓121・hop 88・クリップ121・重なり33）", source)
+        self.assertIn("restorationModel == mosaicOnlyRestorationModel ? miohMosaicOnlyMaximumClipFrames : miohMaximumClipFrames", source)
+        self.assertIn("let clipFrameLimit = maximumClipFrames", source)
+        self.assertIn("Stepper(value: $runner.maxClipLength, in: 1...runner.maximumClipFrames)", source)
+        self.assertIn("maxClipLength = miohMosaicOnlyDefaultClipFrames", source)  # choosing the model sets the trained shape
+        self.assertIn("maxClipLength = min(maxClipLength, miohMaximumClipFrames)", source)  # leaving it restores the limit
+        self.assertIn("private let maximumTemporalBatchFrames = 180", pipeline)
+        self.assertIn("private let maximumPassthroughTemporalBatchFrames = 1200", pipeline)
+        self.assertIn("config.restorationRunner == passthroughRestorationRunnerName\n      ? maximumPassthroughTemporalBatchFrames : maximumTemporalBatchFrames", pipeline)
+
+    def test_structure_guide_is_selectable_as_an_integrated_restoration_model(self):
+        source = APP_SOURCE.read_text()
+        remote = (ROOT / "packaging/macOS/standalone/RemoteControlServer.swift").read_text()
+
+        self.assertIn(
+            'private let sulphurStructureGuideRestorationModel = "sulphur2-structure-guide-v4-coreai"',
+            source,
+        )
+        self.assertIn("  sulphurStructureGuideRestorationModel,\n", source)
+        self.assertIn('object["inputMode"] as? String == "structure-guide"', source)
+        self.assertIn("let usesSulphurRestoration = isIntegratedPackRestoration(restorationModel)", source)
+        self.assertIn("nativeEnhancer = (pack, 2)", source)
+        self.assertIn("usesSulphurRestoration ? 1 : Float(roiEnhancerStrength)", source)
+        self.assertIn("selectROIEnhancer(\"none\")", source)
+        self.assertIn("roiRefineFastMode = false", source)
+        self.assertIn("roiRefineSteps = 4", source)
+        self.assertIn("roiRefineContinuationFrames = 9", source)
+        self.assertIn("swiftVRTemporalFilter = 0", source)
+        self.assertIn("swiftVRStabilizationRadius = 1", source)
+        self.assertIn("Sulphur 2 構造ガイド v4（BasicVSR++＋生成復元）", source)
+        self.assertIn("sulphurRestorationPack", remote)
+        self.assertIn("runner.previewRestorationModels.map", remote)
+
+        constants_exporter = (ROOT / "scripts/apple/export_ltx23_roi_refine_constants.py").read_text()
+        self.assertIn('"prompt_embedding_sha256": prompt_sha256', constants_exporter)
+
+    def test_optional_roi_refine_server_validates_structure_guide_constants(self):
+        sources = ROOT / "build/ltx2-mac/ltx-video-swift-mlx/Sources/LTXVideo/Pipeline"
+        if not sources.is_dir():
+            self.skipTest("requires a local ROI Refine server source checkout")
+        server = (
+            sources / "ROIRefineServer.swift"
+        ).read_text()
+        core_ai = (
+            sources / "ROIRefineCoreAI.swift"
+        ).read_text()
+        self.assertIn('manifest["promptEmbeddingSHA256"] as? String', server)
+        self.assertIn("structure-guide pack must bind constants", server)
+        self.assertIn('metadata["prompt_embedding_sha256"] != expectedPromptSHA256', core_ai)
 
     def test_build_uses_python_only_for_model_generation(self):
         script = BUILD_SCRIPT.read_text()
@@ -1282,7 +1504,7 @@ class StandaloneAppOptionTests(unittest.TestCase):
         self.assertIn('COREAI_DISTRIBUTION="portable"', script)
         self.assertIn('build/macos-standalone-universal', script)
         self.assertIn('APP_BASENAME="mioh-universal"', script)
-        self.assertIn('DMG_BASENAME="mioh-universal-0.14.3-021-unsigned"', script)
+        self.assertRegex(script, r'DMG_BASENAME="mioh-universal-\d+\.\d+\.\d+-\d+-unsigned"')
         self.assertIn('exec "$PACKAGE_DIR/build_app.sh"', script)
 
     def test_universal_bundle_allowlists_conversion_scripts(self):
@@ -1879,12 +2101,10 @@ class StandaloneAppOptionTests(unittest.TestCase):
             pipeline,
         )
         self.assertIn("private let miohMaximumClipFrames = 180", app)
-        self.assertIn("in: 1...miohMaximumClipFrames", app)
+        self.assertIn("in: 1...runner.maximumClipFrames", app)
         self.assertIn("private let maximumTemporalBatchFrames = 180", pipeline)
-        self.assertIn(
-            "config.temporalBatchFrames <= maximumTemporalBatchFrames",
-            pipeline,
-        )
+        self.assertIn("config.temporalBatchFrames <= batchLimit", pipeline)
+        self.assertIn("? maximumPassthroughTemporalBatchFrames : maximumTemporalBatchFrames", pipeline)
         self.assertIn("maximumInternalExportSegmentSeconds = 60.0", pipeline)
         self.assertIn(
             "min(maximumInternalExportSegmentSeconds, requestedSegmentSeconds)",
@@ -1992,6 +2212,10 @@ class StandaloneAppOptionTests(unittest.TestCase):
         self.assertIn("runner.selectROIEnhancerModel($0)", source)
         self.assertIn("roi-distill-x2.mlmodelc", script)
         self.assertIn('"roi-distill-x2.mlmodelc"', verifier)
+        self.assertIn('"roi-distill-v2-x2.mlmodelc"', verifier)
+        self.assertIn("roi-distill-v2-x2.mlmodelc", script)
+        self.assertIn('"roi-distill-v3-x2.mlmodelc"', verifier)
+        self.assertIn("roi-distill-v3-x2.mlmodelc", script)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ The default exports every distilled sigma so the server can run any step count (
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 
 import torch
@@ -42,8 +44,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--size", type=int, default=512, help="Square size (legacy shorthand)")
     parser.add_argument("--width", type=int, help="Pixel width; overrides --size")
     parser.add_argument("--height", type=int, help="Pixel height; overrides --size")
-    parser.add_argument("--sigmas", default="1.0,0.99375,0.9875,0.98125,0.975,0.909375,0.725,0.421875,0")
+    parser.add_argument("--sigmas", default="1.0,0.99375,0.9875,0.98125,0.975,0.909375,0.725,0.421875,0",
+                        help="comma list ending at 0, or ltx2:<steps> for ltx-core's LTX2Scheduler (what "
+                             "ltx-trainer validation samples with)")
+    parser.add_argument("--negative-prompt-embedding", type=Path,
+                        help="also store its prepared context as context_negative (server CFG)")
     return parser.parse_args()
+
+
+def resolve_sigmas(spec: str) -> tuple[list[float], dict[int, list[int]] | None]:
+    """The sigmas to export (ending at 0) and, for a range ltx2:<a>-<b>, each step count's rows among them.
+
+    A range exports the union of LTX2Scheduler's schedules for every step count a...b in one file, so the server
+    can run any of those counts (`schedules` metadata: step count -> rows of the sigmas it denoises from)."""
+    if spec.startswith("ltx2:"):
+        from ltx_core.components.schedulers import LTX2Scheduler
+
+        counts = spec.split(":", 1)[1]
+        first, _, last = counts.partition("-")
+        steps = range(int(first), int(last or first) + 1)
+        per_count = {n: [float(s) for s in LTX2Scheduler().execute(steps=n)][:-1] for n in steps}
+        if len(per_count) == 1:
+            return per_count[steps[0]] + [0.0], None
+        union = sorted({round(s, 7) for schedule in per_count.values() for s in schedule}, reverse=True)
+        rows = {n: [union.index(round(s, 7)) for s in schedule] for n, schedule in per_count.items()}
+        return union + [0.0], rows
+    return [float(s) for s in spec.split(",")], None
 
 
 def main() -> int:
@@ -73,8 +99,13 @@ def main() -> int:
         tools.create_initial_state("cpu", torch.float32, initial_latent=source), tools)
     tokens = state.latent.shape[1]
     saved = load_file(str(args.prompt_embedding))
+    with safe_open(str(args.prompt_embedding), framework="pt", device="cpu") as prompt_file:
+        prompt_metadata = prompt_file.metadata() or {}
+    prompt_sha256 = hashlib.sha256(args.prompt_embedding.read_bytes()).hexdigest()
     context = saved["embeddings"].float()
-    sigmas = [float(s) for s in args.sigmas.split(",")]
+    negative = (load_file(str(args.negative_prompt_embedding))["embeddings"].float()
+                if args.negative_prompt_embedding else None)
+    sigmas, schedules = resolve_sigmas(args.sigmas)
     indices = torch.zeros(1, tokens, dtype=torch.int32)
     out = {"sigmas": torch.tensor(sigmas)}
     with torch.no_grad():
@@ -90,6 +121,11 @@ def main() -> int:
                 cosine, sine = prepared.positional_embeddings
                 out["rope_cosine"], out["rope_sine"] = cosine[0], sine[0]
                 out["context"] = prepared.context[0]
+                if negative is not None:   # the prompt modulation depends on sigma only, so it is shared
+                    out["context_negative"] = head.video_args_preprocessor.prepare(Modality(
+                        latent=state.latent, sigma=torch.tensor([sigma]),
+                        timesteps=TokenTimesteps(torch.tensor([[sigma, 0.0]]), indices, zero_index=1),
+                        positions=state.positions, context=negative, enabled=True)).context[0]
     out["patchify_weight"], out["patchify_bias"] = head.patchify_proj.weight, head.patchify_proj.bias
     out["proj_out_weight"], out["proj_out_bias"] = head.proj_out.weight, head.proj_out.bias
     out["scale_shift_table"] = head.scale_shift_table
@@ -97,7 +133,12 @@ def main() -> int:
     save_file(out, str(args.output), metadata={
         "fps": repr(args.fps), "frames": str(args.frames), "width": str(width), "height": str(height),
         "size": str(args.size) if width == height else "rectangular", "tokens": str(tokens),
-        "prompt": args.prompt_embedding.name})
+        "prompt_file": args.prompt_embedding.name,
+        "prompt": prompt_metadata.get("prompt", ""),
+        "prompt_embedding_sha256": prompt_sha256,
+        "schedule": args.sigmas if args.sigmas.startswith("ltx2:") else "explicit",
+        "schedules": json.dumps({str(n): rows for n, rows in schedules.items()}) if schedules else "",
+        "negative_prompt_file": args.negative_prompt_embedding.name if args.negative_prompt_embedding else ""})
     print(args.output, {k: tuple(v.shape) for k, v in out.items()})
     return 0
 
@@ -135,7 +176,11 @@ def derive_from_square(args: argparse.Namespace, width: int, height: int) -> int
     save_file(out, str(args.output), metadata={
         "fps": repr(fps), "frames": str(args.frames), "width": str(width), "height": str(height),
         "size": "rectangular", "tokens": str(tokens), "derived_from": args.base_constants.name,
-        "prompt": metadata.get("prompt", "unknown"),
+        "prompt_file": metadata.get("prompt_file", metadata.get("prompt", "unknown")),
+        "prompt": metadata.get("prompt", ""),
+        "prompt_embedding_sha256": metadata.get("prompt_embedding_sha256", ""),
+        "schedule": metadata.get("schedule", ""),
+        "schedules": metadata.get("schedules", ""),
     })
     print(args.output, {"rope": tuple(out["rope_cosine"].shape), "tokens": tokens})
     return 0

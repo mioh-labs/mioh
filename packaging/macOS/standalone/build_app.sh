@@ -107,6 +107,8 @@ xcrun swiftc \
   "$PACKAGE_DIR/MacNativeExportBatch.swift" \
   "$PACKAGE_DIR/InputPanelThumbnailCache.swift" \
   "$PACKAGE_DIR/MiohVideoRangeSelection.swift" \
+  "$PACKAGE_DIR/MiohSceneRestoration.swift" \
+  "$PACKAGE_DIR/ROIRefinePackPresets.swift" \
   "$PACKAGE_DIR/MiohApp.swift" \
   "$PACKAGE_DIR/MacMediaBrowser.swift" \
   "$PACKAGE_DIR/MacHLSAVFoundationCapture.swift" \
@@ -151,6 +153,10 @@ xcrun swiftc \
   "$PACKAGE_DIR/SwiftVRNativeClip.swift" \
   "$PACKAGE_DIR/SwiftVRInlineEnhancer.swift" \
   "$PACKAGE_DIR/ROIRefineSceneEnhancer.swift" \
+  "$PACKAGE_DIR/ROIRefineSurroundingsColour.swift" \
+  "$PACKAGE_DIR/ROIRefineRestorationColour.swift" \
+  "$PACKAGE_DIR/ROIRefineMosaicBlock.swift" \
+  "$PACKAGE_DIR/ROIRefineMaskStabilizer.swift" \
   "$PACKAGE_DIR/DistilledROIEnhancer.swift" \
   "$PACKAGE_DIR/ROIEnhancerFrameSmoothing.swift" \
   "$PACKAGE_DIR/MosaicLabelFieldTracker.swift" \
@@ -271,6 +277,10 @@ if [[ "$COREAI_DISTRIBUTION" == "portable" && -d "$MODEL_TOOLS_SOURCE" ]]; then
     export_ltx23_dit_block_coreai.py
     export_ltx23_roi_refine_constants.py
     run_ltx23_roi_refine_coreai.py
+    prepare_roi_mxfp8_layer.py
+    combine_roi_mxfp8_layers.py
+    assemble_roi_mxfp8_pack.py
+    probe_coreai_mx_metal.py
   )
   mkdir -p "$RESOURCES/model-tools/scripts/apple"
   for script in "${portable_apple_scripts[@]}"; do
@@ -281,7 +291,8 @@ chmod +x \
     "$RESOURCES/model-tools/download-mioh-models.zsh" \
     "$RESOURCES/model-tools/convert-mioh-models.zsh" \
     "$RESOURCES/model-tools/install-swiftvr-models.zsh" \
-    "$RESOURCES/model-tools/install-roi-refine.zsh"
+    "$RESOURCES/model-tools/install-roi-refine.zsh" \
+    "$RESOURCES/model-tools/build-roi-refine-v6.zsh"
 fi
 
 if [[ "$MIOH_MODELESS_DISTRIBUTION" != 1 ]]; then
@@ -337,6 +348,22 @@ if [[ -n "${MIOH_ROI_DISTILL_COREML_MODEL:-}" ]]; then
     exit 2
   fi
   ditto "$MIOH_ROI_DISTILL_COREML_MODEL" "$RESOURCES/models/roi-distill-x2.mlmodelc"
+fi
+# ROI Distill v2 (random SwiftVR-teacher crops), a second selectable model next to the first; same rules.
+if [[ -n "${MIOH_ROI_DISTILL_V2_COREML_MODEL:-}" ]]; then
+  if [[ ! -d "$MIOH_ROI_DISTILL_V2_COREML_MODEL" || "${MIOH_ROI_DISTILL_V2_COREML_MODEL:e}" != "mlmodelc" ]]; then
+    print -u2 "MIOH_ROI_DISTILL_V2_COREML_MODEL must be an explicitly compiled .mlmodelc directory"
+    exit 2
+  fi
+  ditto "$MIOH_ROI_DISTILL_V2_COREML_MODEL" "$RESOURCES/models/roi-distill-v2-x2.mlmodelc"
+fi
+# ROI Distill v3 (real 4K teacher pairs, 48x12); same rules.
+if [[ -n "${MIOH_ROI_DISTILL_V3_COREML_MODEL:-}" ]]; then
+  if [[ ! -d "$MIOH_ROI_DISTILL_V3_COREML_MODEL" || "${MIOH_ROI_DISTILL_V3_COREML_MODEL:e}" != "mlmodelc" ]]; then
+    print -u2 "MIOH_ROI_DISTILL_V3_COREML_MODEL must be an explicitly compiled .mlmodelc directory"
+    exit 2
+  fi
+  ditto "$MIOH_ROI_DISTILL_V3_COREML_MODEL" "$RESOURCES/models/roi-distill-v3-x2.mlmodelc"
 fi
 
 COREAI_DETECTION_STEMS=(
@@ -876,6 +903,7 @@ if [[ "$COREAI_DISTRIBUTION" == "portable" ]]; then
     "$RESOURCES/model-tools/download-mioh-models.zsh"
     "$RESOURCES/model-tools/install-swiftvr-models.zsh"
     "$RESOURCES/model-tools/install-roi-refine.zsh"
+    "$RESOURCES/model-tools/build-roi-refine-v6.zsh"
     "$RESOURCES/model-tools/scripts/apple/export_ltx23_dit_block_coreai.py"
     "$RESOURCES/model-tools/scripts/apple/export_ltx23_roi_refine_constants.py"
     "$RESOURCES/model-tools/scripts/apple/run_ltx23_roi_refine_coreai.py"
