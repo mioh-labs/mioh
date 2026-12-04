@@ -37,8 +37,8 @@ This repository is the public source/distribution repository for the macOS build
 
 ## Download
 
-Download `mioh-universal-0.14.3-022-unsigned.dmg` from the
-[`v0.14.3-022` release](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-022).
+Download `mioh-universal-0.14.3-023-unsigned.dmg` from the
+[`v0.14.3-023` release](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-023).
 This release adds scene restoration and ROI Refine pack presets, improves
 ROI Refine colour matching and compositing, and adds local MXFP8 pack
 conversion for users with the v6 support files. Model weights are not bundled.
@@ -62,7 +62,7 @@ The build creates:
 
 ```text
 build/macos-standalone-universal/mioh-universal.app
-build/macos-standalone-universal/mioh-universal-0.14.3-022-unsigned.dmg
+build/macos-standalone-universal/mioh-universal-0.14.3-023-unsigned.dmg
 ```
 
 See [packaging/macOS/README.md](packaging/macOS/README.md) for full build
