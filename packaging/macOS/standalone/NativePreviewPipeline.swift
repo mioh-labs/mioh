@@ -4325,9 +4325,17 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       if let roiRefiner, scene.frames.count > 1 {
         // Like SwiftVR, the model may see the scene through crop views smoothed over neighbouring frames (the
         // detector crop grows and shrinks by up to ~8% a frame); its output is mapped back to each frame's view.
-        let refinerViews = roiRefiner.frameSmoothing > 1
+        var refinerViews = roiRefiner.frameSmoothing > 1
           ? Self.smoothedSwiftVRViews(geometries, window: roiRefiner.frameSmoothing)
           : nil
+        if labelFieldMode, let views = refinerViews {
+          // CELF crops jump: the redraw must still cover every pixel of each frame's own crop
+          refinerViews = ROIEnhancerFrameSmoothing.covering(
+            views,
+            content: geometries.map {
+              (left: $0.padLeft, top: $0.padTop, width: $0.resizedWidth, height: $0.resizedHeight)
+            })
+        }
         // `directInput` is what the model restores from for the 256px packs and what the refined frames
         // composite over and match: the original crop for direct demosaic, otherwise BasicVSR++.
         let directInput = roiRefiner.usesOriginalInput ? originalInput : restored
@@ -4540,6 +4548,18 @@ private final class NativeFrameProcessor: @unchecked Sendable {
                 try await applyFilter(entry, tail)
               }
             }
+          }
+        }
+        // The redraw can come out a few levels darker than the picture around the mosaic. After everything else has
+        // been written, the error measured on the paste's outer block (real picture) is taken off the paste
+        // (MIOH_ROI_REFINE_RIM_COLOUR=0 to compare).
+        if refined != nil, roiRefiner.guideIsMosaic, Self.roiRefineRimColour, Self.roiRefineMaskGrowthBlocks > 0,
+          let block = roiRefineBlock
+        {
+          for index in scene.frames.indices {
+            Self.correctPasteColour(
+              outputs[scene.frames[index].batchIndex], source: sceneSources[index], crop: geometries[index].cropBox,
+              mask: masks[index], alpha: compositePlans[index].blendMask, rim: block)
           }
         }
         compositionSeconds += Date().timeIntervalSince(compositionStart)
@@ -5420,12 +5440,14 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     return max(0, min(4, value))
   }()
 
-  /// What the mosaic-only colour match follows (MIOH_ROI_REFINE_COLOUR_MODE): "global" (default) one offset per frame,
-  /// the mean over the mask against the mosaic's; "boundary" the real picture on a ring just outside the mask (tinted
-  /// squares inside large masks); "mosaic" the mosaic's block means cell by cell (made the restored area sway).
+  /// What the mosaic-only colour match follows (MIOH_ROI_REFINE_COLOUR_MODE): "boundary" (default) the real picture on a
+  /// ring just outside the mask, matched frame by frame (tinted squares inside large masks); "global" one offset per
+  /// frame, the mean over the mask against the mosaic's, averaged over ~1 s (in fast motion the average lags and the
+  /// mask shows as a stair-edged lighter or darker patch on plain skin); "mosaic" the mosaic's
+  /// block means cell by cell (made the restored area sway).
   private static let roiRefineColourMode: String = {
-    let value = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_COLOUR_MODE"] ?? "global"
-    return ["mosaic", "boundary", "global"].contains(value) ? value : "global"
+    let value = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_COLOUR_MODE"] ?? "boundary"
+    return ["mosaic", "boundary", "global"].contains(value) ? value : "boundary"
   }()
 
   /// Frames on each side whose colour shift a frame's mosaic colour match averages (MIOH_ROI_REFINE_COLOUR_FRAMES; 0
@@ -5435,6 +5457,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       ?? (roiRefineColourMode == "boundary" ? 0 : 15)   // global: one value per frame, averaged over ~1 s
     return max(0, min(60, value))
   }()
+
+  private static let roiRefineRimColour = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_RIM_COLOUR"] != "0"
 
   /// Frames on each side that vote on a ROI Refine mask pixel (MIOH_ROI_REFINE_MASK_STABILITY; off by default).
   private static let roiRefineMaskStabilityRadius: Int = {
@@ -5472,7 +5496,7 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       let block = ROIRefineMosaicBlock.steadyBlock(history: &roiRefineBlockHistory, measured: isShort ? nil : measured)
         ?? measured
       FileHandle.standardError.write(Data(
-        "ROI Refine: mosaic block \(block.map(String.init) ?? "none") px (measured \(measured.map(String.init) ?? "none")); CELF masks kept for a \(masks.count)-frame scene\n".utf8))
+        "ROI Refine: mosaic block \(block.map(String.init) ?? "none") px (measured \(measured.map(String.init) ?? "none")); CELF owners \(block == nil || Self.roiRefineMaskGrowthBlocks <= 0 ? "kept" : "grown") for a \(masks.count)-frame scene\n".utf8))
       return (block, false)
     }
     // a short scene may be a false detection: it neither teaches the block size nor gets restored without a grid
@@ -5711,6 +5735,21 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       frameMasks[index] = nil
     }
     let roiRefineBlock = growROIRefineMasksByMosaicBlock(&hardMasks, scene: scene, cropBoxes: cropBoxes)
+    // CELF: the same growth and inside fade, applied to the owner map so that the masks the redraw follows and the
+    // paste weights stay one thing. Without a block size the tracker's own paste zone is used.
+    var labelFrames = scene.frames
+    var grownLabelFields = false
+    if labelFieldMode, Self.roiRefineMaskGrowthBlocks > 0, let block = roiRefineBlock?.block {
+      for index in labelFrames.indices {
+        guard let field = labelFrames[index].labelField else { continue }
+        let cell = Float(field.cellSize)
+        labelFrames[index].labelField = field.grown(
+          radius: Int((Float(block) * Self.roiRefineMaskGrowthBlocks / cell).rounded()),
+          fade: Float(max(3, block)) / cell)
+        hardMasks[index] = Self.makeLabelFieldCropMask(labelFrames[index], cropBox: cropBoxes[index])
+        grownLabelFields = true
+      }
+    }
     if roiRefiner != nil, !labelFieldMode {
       hardMasks = ROIRefineMaskStabilizer.stabilized(
         hardMasks,
@@ -5740,8 +5779,19 @@ private final class NativeFrameProcessor: @unchecked Sendable {
       if scene.frames[index].labelField != nil {
         // CELF: exclusive weights from the owner map (never cached: the
         // owners change from frame to frame even when the crop does not).
-        blendMask = Self.createLabelFieldBlend(
-          scene.frames[index], cropBox: geometry.cropBox)
+        var weights = Self.createLabelFieldBlend(
+          labelFrames[index], cropBox: geometry.cropBox)
+        if grownLabelFields, let insideFade {
+          // a grown owner map can reach past the crop: fade out at the crop sides inside the frame
+          let crop = geometry.cropBox
+          let ramp = ROIRefineMaskStabilizer.insideBlend(
+            [Float](repeating: 1, count: crop.width * crop.height),
+            width: crop.width, height: crop.height, fade: insideFade,
+            fadesLeft: crop.left > 0, fadesTop: crop.top > 0,
+            fadesRight: crop.right < width - 1, fadesBottom: crop.bottom < height - 1)
+          for i in weights.indices { weights[i] *= ramp[i] }
+        }
+        blendMask = weights
       } else if previousGeometry == geometry,
         previousHardMask == hardMasks[index],
         let previousBlendMask
@@ -7101,6 +7151,27 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         resizedCount: geometry.resizedHeight
       )
     )
+  }
+
+  private static func correctPasteColour(
+    _ output: CVPixelBuffer, source: CVPixelBuffer, crop: IntBox, mask: [Float], alpha: [Float], rim: Int
+  ) {
+    guard output !== source, CVPixelBufferGetWidth(output) == CVPixelBufferGetWidth(source),
+      CVPixelBufferGetHeight(output) == CVPixelBufferGetHeight(source), crop.left >= 0, crop.top >= 0,
+      crop.right < CVPixelBufferGetWidth(output), crop.bottom < CVPixelBufferGetHeight(output)
+    else { return }
+    CVPixelBufferLockBaseAddress(source, .readOnly)
+    CVPixelBufferLockBaseAddress(output, [])
+    defer {
+      CVPixelBufferUnlockBaseAddress(output, [])
+      CVPixelBufferUnlockBaseAddress(source, .readOnly)
+    }
+    guard let sourceBase = CVPixelBufferGetBaseAddress(source), let outputBase = CVPixelBufferGetBaseAddress(output)
+    else { return }
+    ROIRefineRestorationColour.correctPaste(
+      outputBase.assumingMemoryBound(to: UInt8.self), outputRowBytes: CVPixelBufferGetBytesPerRow(output),
+      source: sourceBase.assumingMemoryBound(to: UInt8.self), sourceRowBytes: CVPixelBufferGetBytesPerRow(source),
+      left: crop.left, top: crop.top, width: crop.width, height: crop.height, mask: mask, alpha: alpha, rim: rim)
   }
 
   private func composite(

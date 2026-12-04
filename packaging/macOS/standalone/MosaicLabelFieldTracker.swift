@@ -145,6 +145,101 @@ final class LabelFieldFrame: @unchecked Sendable {
     owner(cellX: x / cellSize, cellY: y / cellSize)
   }
 
+  /// The field with every owner grown by `radius` cells from its solid cells (an unowned cell goes to the nearest
+  /// owner) and the weights fading to 0 over `fade` cells inside the grown outline: the per-detection ROI Refine paste
+  /// (grown mask, inside fade) for the owner map. The tracker's own narrow fade follows the mosaic's block-shaped
+  /// outline, where the redraw's small shade difference shows as a staircase. Borders between two owners are not
+  /// faded, and neither are the frame's borders. `boxes` stay as tracked.
+  func grown(radius: Int, fade: Float) -> LabelFieldFrame {
+    guard radius > 0, fade > 0, width > 0, height > 0 else { return self }
+    // one cell more than the growth, so that the fade has an unowned cell to start from
+    let left = max(0, originX - radius - 1), top = max(0, originY - radius - 1)
+    let w = min(gridWidth, originX + width + radius + 1) - left
+    let h = min(gridHeight, originY + height + radius + 1) - top
+    var ids = [UInt16](repeating: 0, count: w * h)
+    var distance = [Float](repeating: .greatestFiniteMagnitude, count: w * h)
+    // Only each owner's largest connected piece is grown. A small separate piece can be a few frames of false
+    // detection (a hand and a corset with no mosaic), which growing turned into a visible
+    // blur; it keeps the tracker's own paste.
+    var piece = [Int](repeating: -1, count: width * height)
+    var sizes: [Int] = []
+    var largest: [UInt16: Int] = [:]
+    for start in piece.indices where owners[start] > 0 && piece[start] < 0 {
+      let label = sizes.count
+      let owner = owners[start]
+      var stack = [start]
+      piece[start] = label
+      var size = 0
+      while let cell = stack.popLast() {
+        size += 1
+        let cx = cell % width, cy = cell / width
+        for ny in max(0, cy - 1)...min(height - 1, cy + 1) {
+          for nx in max(0, cx - 1)...min(width - 1, cx + 1) {
+            let next = ny * width + nx
+            if piece[next] < 0, owners[next] == owner {
+              piece[next] = label
+              stack.append(next)
+            }
+          }
+        }
+      }
+      sizes.append(size)
+      if largest[owner].map({ sizes[$0] < size }) ?? true { largest[owner] = label }
+    }
+    var kept: [(target: Int, coverage: UInt8)] = []
+    for y in 0..<height {
+      for x in 0..<width {
+        let source = y * width + x
+        guard owners[source] > 0 else { continue }
+        let target = (y + originY - top) * w + x + originX - left
+        ids[target] = owners[source]
+        if largest[owners[source]] != piece[source] {
+          kept.append((target, coverage[source]))
+        } else if coverage[source] >= 252 {
+          // the faded rim of the tracker's paste zone is not a seed, but stays owned
+          distance[target] = 0
+        }
+      }
+    }
+    // two-pass chamfer (1, 1.414); `carry` moves the nearest seed's id along
+    func chamfer(_ distance: inout [Float], carry: inout [UInt16]) {
+      for forward in [true, false] {
+        let step = forward ? -1 : 1
+        for row in 0..<h {
+          let y = forward ? row : h - 1 - row
+          for column in 0..<w {
+            let x = forward ? column : w - 1 - column
+            let i = y * w + x
+            for (dx, dy, cost) in [(step, 0, Float(1)), (0, step, 1), (step, step, 1.414), (-step, step, 1.414)] {
+              let nx = x + dx, ny = y + dy
+              guard nx >= 0, nx < w, ny >= 0, ny < h else { continue }
+              let j = ny * w + nx
+              if distance[j] + cost < distance[i] {
+                distance[i] = distance[j] + cost
+                if !carry.isEmpty { carry[i] = carry[j] }
+              }
+            }
+          }
+        }
+      }
+    }
+    var nearest = ids
+    chamfer(&distance, carry: &nearest)
+    for i in ids.indices where ids[i] == 0 && distance[i] <= Float(radius) { ids[i] = nearest[i] }
+    var inside = ids.map { $0 == 0 ? Float(0) : .greatestFiniteMagnitude }
+    var none: [UInt16] = []
+    chamfer(&inside, carry: &none)
+    var weights = inside.map { value -> UInt8 in
+      let t = max(0, min(1, value / fade))
+      return UInt8((t * t * (3 - 2 * t) * 255).rounded())
+    }
+    for piece in kept { weights[piece.target] = piece.coverage }
+    return LabelFieldFrame(
+      gridWidth: gridWidth, gridHeight: gridHeight, cellSize: cellSize,
+      originX: left, originY: top, width: w, height: h,
+      owners: ids, coverage: weights, boxes: boxes)
+  }
+
   /// Grid cells (y * gridWidth + x) a track owns, with their weights.
   func cells(of id: Int) -> [(cell: Int, weight: Float)] {
     var result: [(cell: Int, weight: Float)] = []

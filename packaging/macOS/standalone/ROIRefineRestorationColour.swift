@@ -148,18 +148,141 @@ enum ROIRefineRestorationColour {
       }
     }
     let wide = max(radius + 1, grid / 4)
-    let nearWeight = blurred(weight, grid: grid, radius: radius)
-    let farWeight = blurred(weight, grid: grid, radius: wide)
+    // Three box passes, not one: a single box ends along a straight line, and where the near average gave way to the
+    // wide one there the ratio jumped, leaving rectangles of another colour inside a large mask.
+    func smooth(_ input: [Float], _ radius: Int) -> [Float] {
+      let step = max(1, (radius + 1) / 2)
+      return (0..<3).reduce(input) { result, _ in blurred(result, grid: grid, radius: step) }
+    }
+    let nearWeight = smooth(weight, radius)
+    let farWeight = smooth(weight, wide)
     // The shift belongs to the mosaic only: 1 on it (and the skipped gap), falling to 0 across the ring. Spread over
     // the whole canvas it tinted the rest of the pasted square.
     let core = ROIRefineMosaicBlock.grown(mask, width: grid, height: grid, radius: gap + max(1, ring) / 2)
     let reach = blurred(core, grid: grid, radius: max(1, ring / 2)).map { min(1, max(0, $0)) }
+    let ringCells = weight.reduce(0, +)
     return differences.map { difference in
-      let nearSum = blurred(difference, grid: grid, radius: radius)
-      let farSum = blurred(difference, grid: grid, radius: wide)
+      let nearSum = smooth(difference, radius)
+      let farSum = smooth(difference, wide)
+      // a faint share of the whole ring's average, so cells no blur reaches take it instead of dropping to zero
+      let mean = difference.reduce(0, +) / ringCells
       // the near average where the ring is close, blending into the wide one deeper inside the mask
-      return (0..<gridPlane).map { cell in
-        reach[cell] * (nearSum[cell] + 0.05 * farSum[cell]) / max(1e-6, nearWeight[cell] + 0.05 * farWeight[cell])
+      let floor: Float = 1e-4
+      return (0..<gridPlane).map { cell -> Float in
+        let sum: Float = nearSum[cell] + 0.05 * farSum[cell] + floor * mean
+        let total: Float = nearWeight[cell] + 0.05 * farWeight[cell] + floor
+        return reach[cell] * sum / total
+      }
+    }
+  }
+
+  /// Largest redraw error, in 8-bit levels, a rim pixel may show; more is an outline that moved or mosaic.
+  static let pasteOutlierLimit: Float = 28
+
+  /// Takes the redraw's colour error off a finished paste, at native resolution. The grown mask reaches past the
+  /// mosaic, so its outer `rim` px are real picture in `source`; there `output` - `source` = `alpha` x the redraw's
+  /// error (a redraw a few levels dark showed as a darker square around the mosaic). That error is
+  /// spread smoothly over the paste and subtracted with the same `alpha`. Both frames are BGRA; `mask` and `alpha`
+  /// cover the crop at `left`, `top`.
+  static func correctPaste(
+    _ output: UnsafeMutablePointer<UInt8>, outputRowBytes: Int, source: UnsafePointer<UInt8>, sourceRowBytes: Int,
+    left: Int, top: Int, width: Int, height: Int, mask: [Float], alpha: [Float], rim: Int
+  ) {
+    let cell = 4
+    guard width > 0, height > 0, rim > 0, mask.count == width * height, alpha.count == mask.count else { return }
+    let w = (width + cell - 1) / cell, h = (height + cell - 1) / cell
+    // chamfer distance, in cells, from the unmasked area
+    var distance = [Float](repeating: .greatestFiniteMagnitude, count: w * h)
+    for y in 0..<h {
+      for x in 0..<w where mask[min(height - 1, y * cell + cell / 2) * width + min(width - 1, x * cell + cell / 2)] <= 0.5 {
+        distance[y * w + x] = 0
+      }
+    }
+    for forward in [true, false] {
+      let step = forward ? -1 : 1
+      for row in 0..<h {
+        let y = forward ? row : h - 1 - row
+        for column in 0..<w {
+          let x = forward ? column : w - 1 - column
+          for (dx, dy, cost) in [(step, 0, Float(1)), (0, step, 1), (step, step, 1.414), (-step, step, 1.414)] {
+            let nx = x + dx, ny = y + dy
+            if nx >= 0, nx < w, ny >= 0, ny < h { distance[y * w + x] = min(distance[y * w + x], distance[ny * w + nx] + cost) }
+          }
+        }
+      }
+    }
+    let reach = Float(rim) / Float(cell)
+    var weight = [Float](repeating: 0, count: w * h)
+    var error = [[Float]](repeating: [Float](repeating: 0, count: w * h), count: 3)
+    var brightness: Float = 0
+    for y in 0..<height {
+      for x in 0..<width {
+        let c = (y / cell) * w + x / cell, a = alpha[y * width + x]
+        guard a >= 0.25, distance[c] > 0, distance[c] <= reach else { continue }
+        let o = (top + y) * outputRowBytes + (left + x) * 4, i = (top + y) * sourceRowBytes + (left + x) * 4
+        let d = (0..<3).map { (Float(output[o + $0]) - Float(source[i + $0])) / a }
+        guard d.allSatisfy({ abs($0) <= pasteOutlierLimit }) else { continue }
+        // weighted by alpha squared: a faint pixel's error is mostly rounding noise once divided by alpha
+        weight[c] += a * a
+        brightness += (0..<3).reduce(0) { $0 + Float(source[i + $1]) } / 3 * a * a
+        for channel in 0..<3 { error[channel][c] += d[channel] * a * a }
+      }
+    }
+    let total = weight.reduce(0, +)
+    guard total >= 64 else { return }
+    // the error was measured on this brightness; a pixel much darker (hair, shadow) takes proportionally less,
+    // or the skin's correction tinted it green
+    let reference = max(1, brightness / total)
+    func boxed(_ input: [Float], _ radius: Int) -> [Float] {
+      var current = input, next = input
+      for _ in 0..<3 {
+        for y in 0..<h {
+          var sum: Float = 0
+          for k in 0..<min(w, radius) { sum += current[y * w + k] }
+          for x in 0..<w {
+            if x + radius < w { sum += current[y * w + x + radius] }
+            if x - radius - 1 >= 0 { sum -= current[y * w + x - radius - 1] }
+            next[y * w + x] = sum
+          }
+        }
+        for x in 0..<w {
+          var sum: Float = 0
+          for k in 0..<min(h, radius) { sum += next[k * w + x] }
+          for y in 0..<h {
+            if y + radius < h { sum += next[(y + radius) * w + x] }
+            if y - radius - 1 >= 0 { sum -= next[(y - radius - 1) * w + x] }
+            current[y * w + x] = sum / Float((2 * radius + 1) * (2 * radius + 1))
+          }
+        }
+      }
+      return current
+    }
+    let near = max(2, Int(reach / 3)), far = max(near + 1, max(w, h) / 6)
+    let nearWeight = boxed(weight, near), farWeight = boxed(weight, far)
+    let field = error.map { values -> [Float] in
+      let nearSum = boxed(values, near), farSum = boxed(values, far)
+      let mean = values.reduce(0, +) / total
+      return (0..<(w * h)).map {
+        (nearSum[$0] + 0.02 * farSum[$0] + 1e-3 * mean) / (nearWeight[$0] + 0.02 * farWeight[$0] + 1e-3)
+      }
+    }
+    for y in 0..<height {
+      let gy = max(0, min(Float(h - 1), (Float(y) + 0.5) / Float(cell) - 0.5))
+      let y0 = Int(gy), y1 = min(h - 1, y0 + 1), fy = gy - Float(y0)
+      for x in 0..<width {
+        let a = alpha[y * width + x]
+        guard a > 1e-4 else { continue }
+        let gx = max(0, min(Float(w - 1), (Float(x) + 0.5) / Float(cell) - 0.5))
+        let x0 = Int(gx), x1 = min(w - 1, x0 + 1), fx = gx - Float(x0)
+        let o = (top + y) * outputRowBytes + (left + x) * 4
+        let dim = min(1, (Float(output[o]) + Float(output[o + 1]) + Float(output[o + 2])) / 3 / reference)
+        for channel in 0..<3 {
+          let plane = field[channel]
+          let upper = plane[y0 * w + x0] * (1 - fx) + plane[y0 * w + x1] * fx
+          let lower = plane[y1 * w + x0] * (1 - fx) + plane[y1 * w + x1] * fx
+          let value = Float(output[o + channel]) - a * dim * (upper * (1 - fy) + lower * fy)
+          output[o + channel] = UInt8(max(0, min(255, value.rounded())))
+        }
       }
     }
   }

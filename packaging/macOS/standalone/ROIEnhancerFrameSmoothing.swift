@@ -62,6 +62,36 @@ enum ROIEnhancerFrameSmoothing {
     }
   }
 
+  /// Widens each smoothed view until it holds that frame's own crop. `mapBack` samples the smoothed view for every
+  /// pixel of the frame's grid and repeats the view's edge outside it. A CELF crop can jump within a few frames (a
+  /// mosaic's cells appear or vanish), and the grown paste then showed those streaks.
+  /// `content` is the crop's area on the frame's own grid.
+  static func covering(
+    _ views: [ROIEnhancerSmoothedView], content: [(left: Int, top: Int, width: Int, height: Int)]
+  ) -> [ROIEnhancerSmoothedView] {
+    precondition(views.count == content.count)
+    let last = Float(gridSide - 1)
+    func axis(scale: Float, offset: Float, smoothScale: Float, smoothOffset: Float, start: Int, count: Int)
+      -> (Float, Float)
+    {
+      let ownLow = (Float(start) - offset) / scale, ownHigh = (Float(start + count - 1) - offset) / scale
+      let low = -smoothOffset / smoothScale, high = (last - smoothOffset) / smoothScale
+      if low <= ownLow, high >= ownHigh { return (smoothScale, smoothOffset) }
+      let newLow = min(low, ownLow), newHigh = max(high, ownHigh)
+      let widened = last / (newHigh - newLow)
+      return (widened, -newLow * widened)
+    }
+    return zip(views, content).map { view, area in
+      let x = axis(scale: view.scaleX, offset: view.offsetX, smoothScale: view.smoothScaleX,
+        smoothOffset: view.smoothOffsetX, start: area.left, count: area.width)
+      let y = axis(scale: view.scaleY, offset: view.offsetY, smoothScale: view.smoothScaleY,
+        smoothOffset: view.smoothOffsetY, start: area.top, count: area.height)
+      return ROIEnhancerSmoothedView(
+        scaleX: view.scaleX, offsetX: view.offsetX, scaleY: view.scaleY, offsetY: view.offsetY,
+        smoothScaleX: x.0, smoothOffsetX: x.1, smoothScaleY: y.0, smoothOffsetY: y.1)
+    }
+  }
+
   static func mapBack(
     _ pixels: [Float16], side: Int, view: ROIEnhancerSmoothedView
   ) -> [Float16] {

@@ -132,6 +132,24 @@ class RestorationColourTests(unittest.TestCase):
         self.assertIn('ROIRefineRestorationColour.apply(', pipeline)
         self.assertIn('ROIRefineRestorationColour.swift', BUILD.read_text())
 
+    def test_paste_correction_lifts_a_darker_redraw_at_native_size(self):
+        self.run_harness(r'''
+  let w=240,h=200,row=w*4
+  var mask=[Float](repeating:0,count:w*h),alpha=mask
+  for y in 40..<160 { for x in 40..<200 {
+    mask[y*w+x]=1
+    alpha[y*w+x]=min(1,Float(min(min(x-39,200-x),min(y-39,160-y)))/32)
+  } }
+  let source=[UInt8](repeating:128,count:row*h)
+  var output=source
+  for y in 0..<h { for x in 0..<w { for c in 0..<3 { output[y*row+x*4+c]=UInt8((128-8*alpha[y*w+x]).rounded()) } } }
+  output.withUnsafeMutableBufferPointer { o in source.withUnsafeBufferPointer { s in
+    ROIRefineRestorationColour.correctPaste(o.baseAddress!,outputRowBytes:row,source:s.baseAddress!,sourceRowBytes:row,
+      left:0,top:0,width:w,height:h,mask:mask,alpha:alpha,rim:32)
+  } }
+  for y in 0..<h { for x in 0..<w { precondition(abs(Int(output[y*row+x*4])-128)<=1,"\\(x) \\(y) \\(output[y*row+x*4])") } }
+''')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -83,6 +83,8 @@ final class SegmentWriter {
   private var sequence = 0
   private var segmentStartNanoseconds: Int64?
   private var lastPTS: Int64?
+  // The segment's last picture, appended once more when a source gap crosses a segment boundary (see append).
+  private var lastPixelBuffer: CVReadOnlyPixelBuffer?
   private var writer: AVAssetWriter?
   private var pixelBufferReceiver: AVAssetWriterInput.PixelBufferReceiver?
   private var workingURL: URL?
@@ -326,6 +328,19 @@ final class SegmentWriter {
     if let start = segmentStartNanoseconds,
       ptsNanoseconds >= start + segmentNanoseconds
     {
+      // A source gap (frozen video, audio running) that crosses the boundary would end the file at its
+      // last frame: AVAssetWriter does not stretch the last sample to endSession, so the gap vanished
+      // from the joined video (4.0 s short, export refused by the A/V check). Hold the last
+      // picture until one frame before the boundary, as a gap inside a segment already shows it.
+      if let last = lastPTS, let held = lastPixelBuffer, let receiver = pixelBufferReceiver,
+        ptsNanoseconds - last >= 2 * frameDurationNanoseconds
+      {
+        do {
+          try await receiver.append(held, with: exactTime(ptsNanoseconds - frameDurationNanoseconds - start))
+        } catch {
+          throw EncoderError.writer("gap hold append failed: \(error.localizedDescription)")
+        }
+      }
       // The segment ends where the next one begins, so consecutive segments
       // tile the timeline and each file's video lasts exactly its span.
       completed = try await closeSegment(endNanoseconds: ptsNanoseconds)
@@ -354,6 +369,7 @@ final class SegmentWriter {
       )
     }
     lastPTS = ptsNanoseconds
+    lastPixelBuffer = readOnlyPixelBuffer
     return completed
   }
 
@@ -398,6 +414,7 @@ final class SegmentWriter {
     sequence += 1
     self.writer = nil
     pixelBufferReceiver = nil
+    lastPixelBuffer = nil
     self.workingURL = nil
     self.finalURL = nil
     segmentStartNanoseconds = nil
@@ -411,6 +428,7 @@ final class SegmentWriter {
     }
     writer = nil
     pixelBufferReceiver = nil
+    lastPixelBuffer = nil
     workingURL = nil
     finalURL = nil
     segmentStartNanoseconds = nil
