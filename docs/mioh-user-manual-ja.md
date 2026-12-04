@@ -99,6 +99,21 @@ zsh "$APP/Contents/Resources/model-tools/install-roi-refine.zsh" --app "$APP"
 
 v5のダウンロードには約20 GiBの空き容量が必要です。v6 MXFP8をローカルで変換する場合は、別途入手済みのv6補助ファイルを用意し、`build-roi-refine-v6.zsh --support /path/to/v6-support`を使います。空き容量の目安は全フレームレートで約130 GiB、`--fps 29.970`のように1種類に絞ると約100 GiBです。
 
+v14dのモデルを使う場合は、`build-roi-refine-v14d.zsh`で、`okatti/mioh-roi-refine`のチェックポイントからパックを作ります。`--model`で次の3つから選びます。
+
+| `--model` | ステップ数 | ガイダンス | 特徴 |
+|---|---|---|---|
+| `v14d` | 3〜8（おすすめは8） | CFG 1・STG 1・補正0.7 | いちばん遅いが、細部がいちばん出ます |
+| `v14d-1step` | 1 | CFG 1・STG 0 | いちばん速い |
+| `v14d-2step` | 2 | CFG 1・STG 0 | 1stepより細部が出ます |
+
+```zsh
+APP=/Applications/mioh-universal.app
+zsh "$APP/Contents/Resources/model-tools/build-roi-refine-v14d.zsh" --model v14d-2step --fps 29.970
+```
+
+46 GBのチェックポイントと、サーバー・デコーダーなどの補助ファイルをダウンロードし、`SHA256SUMS`で照合してから、MXFP8への変換と窓ごとの定数の書き出しを行います。空き容量の目安は、フレームレート1種類で約70 GiB、1種類増えるごとに約3.3 GiBです。できあがるパックは、1種類で約18 GiBです。チェックポイントと作業ファイルは、完了後に削除できます。サーバーのソースは https://github.com/mioh-labs/ltx-video-swift-mlx にあります。
+
 標準の保存先は`~/Library/Application Support/mioh/ROIRefine/`です。完了時に表示されたフォルダを、復元タブのROIエンハンサー → ROI Refineで選びます。
 
 パックが推奨するステップ数とガイダンス（CFG・STG・補正）を持っている場合は、ROI Refineの設定に「このパックのおすすめ」の選択が出ます。選ぶと変わるのはこの4つだけで、選ぶまで現在の設定は変わりません。推奨はパックの`roi-refine-pack.json`の`presets`に、`name`、`steps`、`cfg`、`stg`、`rescale`として書きます。

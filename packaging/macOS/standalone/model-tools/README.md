@@ -49,6 +49,31 @@ then run `hf auth login` or set `HF_TOKEN`.
 ./install-roi-refine.zsh --app /Applications/mioh-universal.app
 ```
 
+### v14d packs from the mioh-roi-refine checkpoints
+
+`build-roi-refine-v14d.zsh` builds a pack from one of the three v14d checkpoints on
+`okatti/mioh-roi-refine` (the LoRAs are already merged into them):
+
+| `--model` | Steps | Guidance | Notes |
+|---|---|---|---|
+| `v14d` | 3-8 (8 recommended) | CFG 1, STG 1, rescale 0.7 | slowest, the most detail |
+| `v14d-1step` | 1 | CFG 1, STG 0 | fastest |
+| `v14d-2step` | 2 | CFG 1, STG 0 | more fine detail than v14d-1step |
+
+```zsh
+./build-roi-refine-v14d.zsh --model v14d-2step --fps 29.970
+```
+
+The script downloads the 46 GB checkpoint, the ROI Refine server, the PrunaVAED decoder and the
+manifests (`support/v14d`, pinned revision), checks them against the repository's `SHA256SUMS`, and
+clones a pinned LTX-2 source checkout. It converts the 48 DiT layers to MXFP8 and exports the VAE and
+the window constants. Plan for ~70 GiB free with one frame rate and ~3.3 GiB more per extra rate;
+the finished pack is about 18 GiB with one rate. Interrupted runs reuse finished files. The pack is
+written to `~/Library/Application Support/mioh/ROIRefine/mioh-roi-refine-MODEL-mxfp8` unless `--pack`
+is given. The server is built from https://github.com/mioh-labs/ltx-video-swift-mlx.
+
+### v6 pack
+
 If you already have the v6 LoRA, embeddings, server, manifest and Metal library, build the v6 MXFP8
 pack locally with the optional converter:
 
