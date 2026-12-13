@@ -86,9 +86,9 @@ zsh "$APP/Contents/Resources/model-tools/install-swiftvr-models.zsh" --app "$APP
 
 ROI Refineは、BasicVSR++で復元したROIを生成モデル（LTX-2.3派生のSulphur 2に、mioh用のIC-LoRAを適用したもの）で描き直すROIエンハンサーです。macOS 27以降とApple Siliconが必要で、書き出し専用です。モデル一式（パック）はアプリの外に保存されるため、アプリを更新しても残ります。
 
-初回導入では、配布リポジトリ`okatti/mioh-roi-refine`から変換済みのv5パックを取得できます。このリポジトリは手動承認制です。
+初回導入では、配布リポジトリ`okatti/mioh-roi-refine`（https://huggingface.co/okatti/mioh-roi-refine ）から変換済みのv5パックを取得できます。このリポジトリは手動承認制です。
 
-1. ブラウザでリポジトリのページを開き、アクセスを申請します。LTX-2 Community Licenseと利用制限（Attachment A）への同意が必要です。
+1. ブラウザで[リポジトリのページ](https://huggingface.co/okatti/mioh-roi-refine)を開き、アクセスを申請します。LTX-2 Community Licenseと利用制限（Attachment A）への同意が必要です。
 2. 承認されたら、ターミナルで`hf auth login`を実行し、Hugging Faceのアクセストークンを登録します。環境変数`HF_TOKEN`でも構いません。
 3. 次のコマンドを実行します。
 
