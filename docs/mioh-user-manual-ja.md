@@ -1,9 +1,9 @@
 # mioh ユーザーマニュアル
 
-バージョン 0.14.3-024
+バージョン 0.14.3-025
 
 対象: mioh-universal for macOS
-改訂日: 2026年11月29日
+改訂日: 2026年12月13日
 
 ## 1. miohについて
 
@@ -23,7 +23,7 @@ miohは、動画内のモザイク領域を検出し、復元モデルで処理�
 
 ## 2. インストールと起動
 
-1. [miohのv0.14.3-024リリース](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-024)から`mioh-universal-0.14.3-024-unsigned.dmg`を入手します。
+1. [miohのv0.14.3-025リリース](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-025)から`mioh-universal-0.14.3-025-unsigned.dmg`を入手します。
 2. `mioh-universal.app`を`Applications`へドラッグします。
 3. 次節のモデルダウンロードと変換を完了します。
 4. Applicationsフォルダからmiohを起動します。
@@ -145,13 +145,13 @@ uv run --no-project --python 3.12 --with reportlab \
 zsh packaging/macOS/standalone/build_universal_app.sh
 ```
 
-成果物は`build/macos-standalone-universal/mioh-universal.app`と`build/macos-standalone-universal/mioh-universal-0.14.3-024-unsigned.dmg`です。ビルドはモデルなしの配布物を作成します。モデルを使うMacでは、アプリのインストール後に2.1節のダウンロード・変換を行ってください。ビルド用スクリプトはアプリ本体とCore AIヘルパーを別々のmacOSターゲット向けにコンパイルします。
+成果物は`build/macos-standalone-universal/mioh-universal.app`と`build/macos-standalone-universal/mioh-universal-0.14.3-025-unsigned.dmg`です。ビルドはモデルなしの配布物を作成します。モデルを使うMacでは、アプリのインストール後に2.1節のダウンロード・変換を行ってください。ビルド用スクリプトはアプリ本体とCore AIヘルパーを別々のmacOSターゲット向けにコンパイルします。
 
 ビルド後は次を確認します。`hdiutil verify`の成功に加え、アプリ内のPythonと2本のモデルツールが存在することが重要です。
 
 ```zsh
 APP=build/macos-standalone-universal/mioh-universal.app
-DMG=build/macos-standalone-universal/mioh-universal-0.14.3-024-unsigned.dmg
+DMG=build/macos-standalone-universal/mioh-universal-0.14.3-025-unsigned.dmg
 test -x "$APP/Contents/Resources/runtime/bin/python3.12"
 test -f "$APP/Contents/Resources/model-tools/download-mioh-models.zsh"
 test -f "$APP/Contents/Resources/model-tools/convert-mioh-models.zsh"
@@ -183,7 +183,7 @@ shasum -a 256 "$DMG"
 | 項目 | 説明 |
 | --- | --- |
 | 入力 | 単一動画または動画を含むフォルダを選択します。 |
-| 処理範囲 | プレビューを見ながら開始時刻・終了時刻・選択時間を0.01秒単位で指定します。左端は動画先頭、右端は動画末尾の共通目盛です。 |
+| 処理範囲 | プレビューを見ながら開始時刻・終了時刻・選択時間を指定します。時刻（H:M:S、例 1:23:45.50）・秒・フレーム番号のどれでも入力でき、Returnを押すか欄を離れると反映されます。フレーム番号は元の動画のもので、先頭が0、終了フレームは範囲に含みます。指定した範囲は動画ごとに保存され、同じ動画を開き直すと復元されます（長さが変わったファイルでは復元しません）。左端は動画先頭、右端は動画末尾の共通目盛です。 |
 | 出力 | 完成動画のファイルパスです。同名ファイルがある場合は開始時に確認します。 |
 | 一時フォルダ | 一般的な一時ファイルの保存先です。初期値は`/tmp`です。 |
 | FFmpeg一時フォルダ | 分割・結合・エンコード用一時ファイルの保存先です。空欄なら自動選択します。 |
@@ -571,4 +571,4 @@ ROIエンハンサー強度、テクスチャ、ディテール、シャープ�
 | メモリ | 掃除間隔1、空き4GB、MPS比率0.46 |
 | 再生 | バッファ8秒、通常、SBS左右、左目、視野角60度 |
 
-本マニュアルのインストール・ビルド・モデル導入手順はmioh-universal 0.14.3-024の配布スクリプトを基準にしています。画面項目は配布版や選択したモデルにより異なる場合があります。
+本マニュアルのインストール・ビルド・モデル導入手順はmioh-universal 0.14.3-025の配布スクリプトを基準にしています。画面項目は配布版や選択したモデルにより異なる場合があります。
