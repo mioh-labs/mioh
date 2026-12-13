@@ -291,6 +291,34 @@ enum ROIRefineRestorationColour {
   /// frame to frame as the picture moves under its fixed grid; matched frame by frame, those jumps came back as a
   /// coarse flicker of the restored area. The shift is a smooth colour bias, so its
   /// average over a second or so keeps the colour and loses the jumps.
+  /// Each frame's shift replaced by the per-cell median of its own and up to `radius` neighbours' on each side (frames
+  /// without a shift skipped; a frame without one keeps none; fewer than three keep their own). The boundary shift is measured on one frame's ring, and
+  /// when the ring caught a moving outline one or two frames took a far larger shift and the mosaic's area turned
+  /// dark for a frame (19-30 levels against the neighbours' 1-5); a median keeps such a spike out
+  /// while a real change of light, which lasts, still comes through.
+  static func temporalMedian(_ shifts: [[[Float]]?], radius: Int) -> [[[Float]]?] {
+    guard radius > 0, shifts.count > 1, let first = shifts.compactMap({ $0 }).first else { return shifts }
+    let shape = first.map(\.count)
+    let usable = shifts.map { field in field.flatMap { $0.map(\.count) == shape ? $0 : nil } }
+    return shifts.indices.map { index in
+      guard usable[index] != nil else { return shifts[index] }
+      let window = (max(0, index - radius)...min(shifts.count - 1, index + radius)).compactMap { usable[$0] }
+      guard window.count > 2 else { return shifts[index] }
+      var values = [Float](repeating: 0, count: window.count)
+      return shape.indices.map { channel in
+        (0..<shape[channel]).map { cell in
+          for (slot, field) in window.enumerated() { values[slot] = field[channel][cell] }
+          values.sort()
+          let middle = values.count / 2
+          // an even window (a frame without a shift, or the scene's end) takes the smaller of the two middle values:
+          // with two spike frames among four, their mean still carried half the spike
+          if values.count % 2 == 1 { return values[middle] }
+          return abs(values[middle - 1]) <= abs(values[middle]) ? values[middle - 1] : values[middle]
+        }
+      }
+    }
+  }
+
   static func temporallyAveraged(_ shifts: [[[Float]]?], radius: Int) -> [[[Float]]?] {
     guard radius > 0, shifts.count > 1, let first = shifts.compactMap({ $0 }).first else { return shifts }
     let shape = first.map(\.count)

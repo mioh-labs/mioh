@@ -63,6 +63,10 @@ class NativeDecoderBackendsTests(unittest.TestCase):
         subprocess.run([cls.ffmpeg, "-hide_banner", "-loglevel", "error", "-display_rotation", "90",
                         "-i", str(cls.cfr), "-c", "copy", str(cls.rotated)],
                        check=True, capture_output=True, timeout=30)
+        # anamorphic: stored 180x96 at 8:9, displayed 160x96 (a DVD-style 720x478 8:9 source)
+        cls.anamorphic = cls.directory / "synthetic-anamorphic.mp4"
+        subprocess.run(base + ["-vf", "scale=180:96,setsar=8/9", "-c:v", "libx264", str(cls.anamorphic)],
+                       check=True, capture_output=True, timeout=30)
         cls.offset = cls.directory / "synthetic-offset.mp4"
         subprocess.run([cls.ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(cls.cfr),
                         "-c", "copy", "-output_ts_offset", "0.2", str(cls.offset)],
@@ -147,6 +151,16 @@ class NativeDecoderBackendsTests(unittest.TestCase):
                 self.assertNotIn("error", result)
                 self.assertEqual(len(result["pts"]), 60)
                 self.assertTrue(all(item == size for item in result["sizes"]), result["sizes"][:2])
+
+    def test_every_reader_decodes_anamorphic_video_at_its_display_size(self):
+        # AVAssetReader decodes at the 180x96 storage size unless asked to scale; restored frames are composed at
+        # the 160x96 display size, so mixing the two broke the crossfade ("input dimensions do not match")
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                result, _ = self.decode(backend, path=self.anamorphic)
+                self.assertNotIn("error", result)
+                self.assertEqual(len(result["pts"]), 60)
+                self.assertTrue(all(item == [160, 96] for item in result["sizes"]), result["sizes"][:2])
 
     def test_ffmpeg_vfr_seek_does_not_restart_timestamps(self):
         full, _ = self.decode("ffmpegSoftware", self.vfr)

@@ -1237,6 +1237,12 @@ private final class ContinuousVideoDecoder: @unchecked Sendable {
   private let input: URL
   private let ffmpeg: URL?
   private let expectedFFmpegSize: (Int, Int)
+  // The track's display size before rotation. An anamorphic track (pixel
+  // aspect ratio other than 1:1, e.g. 720x478 stored at 8:9) decodes at its
+  // storage size unless AVAssetReader is asked to scale; the description and
+  // every output pool use the display size, so passthrough frames would then
+  // disagree with restored ones (crossfade input dimensions do not match).
+  private let decodedSize: (Int, Int)
   private var ffmpegReader: NativeFFmpegReader?
   private let startTime: CMTime
   private let endTime: CMTime?
@@ -1302,7 +1308,10 @@ private final class ContinuousVideoDecoder: @unchecked Sendable {
     }
     self.track = track
     let transform = try await track.load(.preferredTransform)
-    let natural = try await track.load(.naturalSize).applying(transform)
+    let untransformed = try await track.load(.naturalSize)
+    decodedSize = (max(1, Int(abs(untransformed.width).rounded())),
+                   max(1, Int(abs(untransformed.height).rounded())))
+    let natural = untransformed.applying(transform)
     expectedFFmpegSize = (max(1, Int(abs(natural.width).rounded())),
                           max(1, Int(abs(natural.height).rounded())))
     assetDuration = try await asset.load(.duration)
@@ -1448,6 +1457,8 @@ private final class ContinuousVideoDecoder: @unchecked Sendable {
         Int(kCVPixelFormatType_32BGRA),
       kCVPixelBufferMetalCompatibilityKey as String: true,
       kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+      kCVPixelBufferWidthKey as String: decodedSize.0,
+      kCVPixelBufferHeightKey as String: decodedSize.1,
     ]
     let output = AVAssetReaderTrackOutput(
       track: track,
@@ -1499,6 +1510,7 @@ private final class ContinuousVideoDecoder: @unchecked Sendable {
     self.reader = reader
     let nalLength = malformedH264NALLength
     let syntheticHeadEnd = leadingEmptyEditNanoseconds
+    let decodedSize = decodedSize
     task = Task.detached(priority: .userInitiated) { [ring, diagnostics, backend] in
       var reorderBuffer = MalformedH264FrameReorderBuffer()
       var failure: Error?
@@ -1595,6 +1607,16 @@ private final class ContinuousVideoDecoder: @unchecked Sendable {
             pixelBuffer: $0,
             ptsNanoseconds: ptsNanoseconds
           )
+        }
+        guard CVPixelBufferGetWidth(frame.pixelBuffer) == decodedSize.0,
+          CVPixelBufferGetHeight(frame.pixelBuffer) == decodedSize.1
+        else {
+          failure = NativePreviewError.reader(
+            "decoded frame size \(CVPixelBufferGetWidth(frame.pixelBuffer))x"
+              + "\(CVPixelBufferGetHeight(frame.pixelBuffer)) disagrees with the "
+              + "video track's display size \(decodedSize.0)x\(decodedSize.1)"
+          )
+          break
         }
         decodedFrames += 1
         lastDecodedPTS = ptsNanoseconds
@@ -4036,6 +4058,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
   private let outputPool: CVPixelBufferPool
   private let outputAllocationAttributes: CFDictionary
   private let outputBufferLimit: Int
+  /// Frames the next clip repeats from the one before (the export's temporal overlap).
+  private let clipOverlap: Int
   private let sourceWidth: Int
   private let sourceHeight: Int
   private let restorer: any NativeRestoring
@@ -4076,8 +4100,10 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     labelFieldMode: Bool = false,
     effects: NativeRestoreEffects,
     outputBufferLimit: Int,
-    detectionEmptyLookahead: Int
+    detectionEmptyLookahead: Int,
+    clipOverlap: Int = 0
   ) throws {
+    self.clipOverlap = max(0, clipOverlap)
     sourceWidth = width
     sourceHeight = height
     self.restorer = restorer
@@ -4271,6 +4297,19 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     async throws -> [CVPixelBuffer] {
     guard !detected.isEmpty else { return [] }
     var outputs = detected.map { $0.frame.pixelBuffer }
+    // batch index -> crop boxes ROI Refine redrew there (for the next clip's continuation)
+    var roiRefinedBoxes: [Int: [IntBox]] = [:]
+    defer {
+      if let roiRefiner, roiRefiner.clipContinuationFrames > 0 {
+        roiRefineCarry = [:]
+        let start = ROIRefineSceneEnhancer.clipCarryStart(clipFrames: detected.count, overlap: clipOverlap)
+        for index in start..<detected.count {
+          if let boxes = roiRefinedBoxes[index] {
+            roiRefineCarry[detected[index].frame.ptsNanoseconds] = (outputs[index], boxes)
+          }
+        }
+      }
+    }
     let scenes = Self.droppingFalseDetectionScenes(
       labelFieldMode ? labelFieldScenes(detected) : trackScenes(detected), detected: detected,
       blockSize: ROIRefineMosaicBlock.steadyBlock(history: &roiRefineBlockHistory, measured: nil),
@@ -4365,6 +4404,14 @@ private final class NativeFrameProcessor: @unchecked Sendable {
         // the 256px crops stretch the scene's largest crop width and height to 256 separately
         let cropWidth = geometries.map(\.cropBox.width).max() ?? 1
         let cropHeight = geometries.map(\.cropBox.height).max() ?? 1
+        // The scene's first frames as the previous clip already showed them, sampled like `refinerInput`, when that
+        // clip redrew the same place there (crop boxes overlapping by half): the scene carries on from them.
+        let carried = roiRefineCarriedFrames(scene: scene, geometries: geometries, detected: detected,
+                                             want: roiRefiner.clipContinuationFrames)
+        let continuation = carried == 0 ? nil : Self.sourceGridView(
+          sources: scene.frames[0..<carried].map { roiRefineCarry[detected[$0.batchIndex].frame.ptsNanoseconds]!.frame },
+          geometries: Array(geometries[0..<carried]), views: refinerViews.map { Array($0[0..<carried]) },
+          side: refinerInputSide)
         var refinedViews = try await roiRefiner.refine(
           restored: refinerInput, restoredSide: refinerInputSide, structureGuide: refinerGuide, masks: refinerMasks,
           frameCount: scene.frames.count,
@@ -4373,7 +4420,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
           // the scene's first frame in the video, so overlapping clips draw from the same noise
           noiseOffsetFrames: Int(
             (Double(detected[scene.frames[0].batchIndex].frame.ptsNanoseconds) / 1_000_000_000
-              * roiRefiner.framesPerSecond).rounded()))
+              * roiRefiner.framesPerSecond).rounded()),
+          continuation: continuation, continuationFrames: carried)
         restorationSeconds += Date().timeIntervalSince(enhancementStart)
         let compositionStart = Date()
         let side = roiRefiner.outputSide(cropSide: max(cropWidth, cropHeight))
@@ -4413,8 +4461,8 @@ private final class NativeFrameProcessor: @unchecked Sendable {
           }
         }
         // The refined ROI comes out slightly brighter/darker and shifted in colour, and its generated colour varies
-        // from frame to frame. Each frame takes its chroma from the BasicVSR++ crop and its luma from the mosaic
-        // (unless switched off).
+        // from frame to frame. The default (boundary) shifts it toward the original picture just outside the mask,
+        // for mosaic-only and BasicVSR++-guided packs alike (unless switched off).
         if let frames = refined, roiRefiner.colourMatch {
           refined = nil
           // luma follows the mosaic only past its block size, so nothing the mosaic cannot know changes. The radius is
@@ -4423,11 +4471,14 @@ private final class NativeFrameProcessor: @unchecked Sendable {
           let blockCells = roiRefineBlock.map {
             max(3, Int((Float($0) * Float(restorationSize) / Float(max(cropWidth, cropHeight, 1)) / 2).rounded()))
           }
-          let boundaryMode = roiRefiner.guideIsMosaic && Self.roiRefineColourMode == "boundary"
+          // boundary also when BasicVSR++ ran: the per-place match pulled each frame's luma to the mosaic half a block
+          // at a time and its chroma to BasicVSR++ 4 px at a time, so faint bands of shade followed the mosaic rows
+          // and flickered with them (v15 BasicVSR++-guided pack)
+          let boundaryMode = Self.roiRefineColourMode == "boundary"
           // global also when BasicVSR++ ran: the per-place match took each place's luma from the mosaic itself, whose
           // blocks sit still on the screen while the restored picture moves underneath them.
           let globalMode = Self.roiRefineColourMode == "global"
-          let shifts = frames.indices.map { index -> [[Float]]? in
+          let measured = frames.indices.map { index -> [[Float]]? in
             if globalMode {
               return ROIRefineRestorationColour.globalShift(
                 frames[index], mosaic: directInput, center: index, mask: modelMasks[index],
@@ -4452,6 +4503,10 @@ private final class NativeFrameProcessor: @unchecked Sendable {
               chromaBlurRadius: roiRefiner.guideIsMosaic ? (blockCells ?? ROIRefineRestorationColour.lumaRadius)
                 : ROIRefineRestorationColour.chromaRadius)
           }
+          // the boundary shift comes from one frame's ring: a ring that caught a moving outline gave one or two frames a
+          // far larger shift, and the mosaic's area went dark for a frame
+          let shifts = boundaryMode
+            ? ROIRefineRestorationColour.temporalMedian(measured, radius: Self.roiRefineColourMedianFrames) : measured
           // the mosaic's block means jump from frame to frame: the shift follows their average over about a second
           var averaged = ROIRefineRestorationColour.temporallyAveraged(
             shifts, radius: roiRefiner.guideIsMosaic && !globalMode ? Self.roiRefineColourFrames : 0)
@@ -4560,6 +4615,11 @@ private final class NativeFrameProcessor: @unchecked Sendable {
             Self.correctPasteColour(
               outputs[scene.frames[index].batchIndex], source: sceneSources[index], crop: geometries[index].cropBox,
               mask: masks[index], alpha: compositePlans[index].blendMask, rim: block)
+          }
+        }
+        if refined != nil {
+          for index in scene.frames.indices {
+            roiRefinedBoxes[scene.frames[index].batchIndex, default: []].append(geometries[index].cropBox)
           }
         }
         compositionSeconds += Date().timeIntervalSince(compositionStart)
@@ -5458,6 +5518,12 @@ private final class NativeFrameProcessor: @unchecked Sendable {
     return max(0, min(60, value))
   }()
 
+  /// Frames on each side whose boundary colour shifts a frame takes the median of (MIOH_ROI_REFINE_COLOUR_MEDIAN; 0 off).
+  /// Two outvote a spike of up to two frames.
+  private static let roiRefineColourMedianFrames: Int = {
+    max(0, min(15, ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_COLOUR_MEDIAN"].flatMap(Int.init) ?? 2))
+  }()
+
   private static let roiRefineRimColour = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_RIM_COLOUR"] != "0"
 
   /// Frames on each side that vote on a ROI Refine mask pixel (MIOH_ROI_REFINE_MASK_STABILITY; off by default).
@@ -5471,8 +5537,37 @@ private final class NativeFrameProcessor: @unchecked Sendable {
   /// scene without a clear grid uses the block size of the scenes before it; with none yet it keeps its masks and the
   /// composite's fixed margin. Returns the block size the masks grew by, and whether a short scene showed no grid.
   private var previousBatchHadScenes = false
+  /// ROI Refine across clips: the last output frames of the previous batch this processor made (by PTS), each with
+  /// the crop boxes ROI Refine redrew on it. The next clip overlaps them, so a scene that carries on there starts from
+  /// what was already shown instead of drawing new detail at every clip boundary.
+  private var roiRefineCarry: [Int64: (frame: CVPixelBuffer, refined: [IntBox])] = [:]
   /// Recent scenes' block sizes: one mosaic keeps its block size, while a single measurement can be far off.
   private var roiRefineBlockHistory: [Int] = []
+
+  /// How many of the scene's first frames (`want`: 1, 9 or 17; else 1, else 0) the previous clip already redrew at
+  /// the same place: each frame's crop box overlaps one ROI Refine redrew there by half (IoU). The scene keeps at
+  /// least one frame of its own to draw.
+  private func roiRefineCarriedFrames(
+    scene: NativeScene, geometries: [NativeClipGeometry], detected: [DetectedFrame], want: Int
+  ) -> Int {
+    guard want > 0, !roiRefineCarry.isEmpty else { return 0 }
+    func iou(_ a: IntBox, _ b: IntBox) -> Double {
+      let w = min(a.right, b.right) - max(a.left, b.left) + 1, h = min(a.bottom, b.bottom) - max(a.top, b.top) + 1
+      guard w > 0, h > 0 else { return 0 }
+      let inter = Double(w * h)
+      return inter / (Double(a.width * a.height) + Double(b.width * b.height) - inter)
+    }
+    var available = 0
+    for (index, frame) in scene.frames.enumerated() {
+      guard index < want, index + 1 < scene.frames.count,
+        index == 0 || frame.batchIndex == scene.frames[index - 1].batchIndex + 1,
+        let carry = roiRefineCarry[detected[frame.batchIndex].frame.ptsNanoseconds],
+        carry.refined.contains(where: { iou($0, geometries[index].cropBox) >= 0.5 })
+      else { break }
+      available += 1
+    }
+    return available >= want ? want : available >= 1 ? 1 : 0
+  }
 
   private func growROIRefineMasksByMosaicBlock(
     _ masks: inout [[Float]], scene: NativeScene, cropBoxes: [IntBox]
@@ -8769,8 +8864,13 @@ private struct NativePreviewPipeline {
         "outputCoreEndNanoseconds must be greater than outputCoreStartNanoseconds"
       )
     }
+    // ROI Refine carries each scene on from the previous clip's last frames (clip continuation): the clips overlap
+    // by at least those frames.
+    let roiRefineCarryFrames = (config.roiEnhancerStrength ?? 0) > 0
+      && config.roiEnhancerModel.map { ROIRefinePack.isRoot(URL(fileURLWithPath: $0)) } == true
+      ? ROIRefineSceneEnhancer.clipContinuationFrames(conditionFrames: config.roiRefineConditionFrames ?? 9) : 0
     let overlap = min(
-      max(0, config.temporalOverlap ?? 0),
+      max(0, config.temporalOverlap ?? 0, roiRefineCarryFrames),
       config.temporalBatchFrames - 1
     )
     let outputDirectory = URL(
@@ -9135,7 +9235,8 @@ private struct NativePreviewPipeline {
           labelFieldMode: config.multiMosaicMode == "labelField",
           effects: restoreEffects,
           outputBufferLimit: perProcessorOutputLimit,
-          detectionEmptyLookahead: config.detectionEmptyLookahead ?? 0
+          detectionEmptyLookahead: config.detectionEmptyLookahead ?? 0,
+          clipOverlap: overlap
         )
       )
     }

@@ -325,6 +325,20 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
   private let missMaximum = 10
   private let auditEvery = 5
   private let reidPixels = 64
+  /// Motion cue: where several mosaics cross, the detector gives one blob
+  /// and every grid is the same, so only motion tells the pieces apart. The
+  /// mean luma of every cell is compared with the previous frame's, shifted
+  /// by each track's velocity. Off with MIOH_CELF_MOTION=0.
+  private let motionEnabled = ProcessInfo.processInfo.environment["MIOH_CELF_MOTION"] != "0"
+  /// Weight of the per-cell motion mismatch in the competitive growth.
+  private let motionWeight: Float = 3
+  /// Luma levels of extra mean difference that make one unit of mismatch.
+  private let motionScale: Float = 6
+  /// A seed whose motion mismatch reaches this is dropped (another track's
+  /// motion explains the cell clearly better).
+  private let motionSeedLimit: Float = 1
+  /// Mean 4x4 luma of every cell in the previous frame (-1 = not measured).
+  private var previousCellLuma: [Float]?
 
   let width: Int
   let height: Int
@@ -404,6 +418,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
         tracks.removeAll()
         lost.removeAll()
         shown.removeAll()
+        previousCellLuma = nil
       }
     }
     previousThumbnail = thumbnail
@@ -415,8 +430,14 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     }
     let detectorSupport = support
 
-    // Predict each track: translation search around its previous velocity.
     let ids = tracks.keys.sorted()
+    // Mean luma per cell around the support and every track (motion cue).
+    let cellLuma: [Float]? = motionEnabled
+      ? measureCellLuma(support: support, trackIDs: ids, luma: luma) : nil
+    let lumaBefore = previousCellLuma
+    previousCellLuma = cellLuma
+
+    // Predict each track: translation search around its previous velocity.
     var predicted: [Int: [Bool]] = [:]
     var predictedCells: [Int: [Int]] = [:]
     var predictedVelocity: [Int: (Int, Int)] = [:]
@@ -431,15 +452,29 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
           let vy = track.vy + dy
           let vx = track.vx + dx
           var hits = 0
+          var sampled = 0
+          var difference: Float = 0
+          var compared = 0
           var index = 0
           while index < track.cells.count {
             let cell = track.cells[index]
             let y = min(gridHeight - 1, max(0, cell / gridWidth + vy))
             let x = min(gridWidth - 1, max(0, cell % gridWidth + vx))
-            if support[y * gridWidth + x] { hits += 1 }
+            let target = y * gridWidth + x
+            if support[target] { hits += 1 }
+            sampled += 1
+            if let lumaBefore, let cellLuma, lumaBefore[cell] >= 0, cellLuma[target] >= 0 {
+              difference += abs(cellLuma[target] - lumaBefore[cell])
+              compared += 1
+            }
             index += step
           }
-          let score = Double(hits) - 0.01 * Double(abs(dy) + abs(dx))
+          var score = Double(hits) - 0.01 * Double(abs(dy) + abs(dx))
+          // Inside a crossing every shift lands on support; the luma of the
+          // track's own cells tells which shift it really moved by.
+          if compared >= max(8, sampled / 2) {
+            score -= Double(sampled) * Double(difference / Float(compared)) / 12
+          }
           if score > bestScore {
             bestScore = score
             best = (vy, vx)
@@ -614,9 +649,17 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     var conflict = [Bool](repeating: false, count: cellCount)
     var gates: [[Bool]] = []
     var mismatches: [[Float]?] = []
+    var motion: [Int: [Float]] = [:]
+    if let lumaBefore, let cellLuma {
+      motion = motionMismatch(
+        tracks: activeIDs, nearBoxes: nearBoxes, velocity: predictedVelocity,
+        support: support, before: lumaBefore, now: cellLuma)
+    }
+    var motionMaps: [[Float]?] = []
     for id in activeIDs {
       let slot = Int32(slots.count + 1)
       slots.append(id)
+      motionMaps.append(motion[id])
       let bounds = nearBoxes[id]!
       let height = bounds.bottom - bounds.top + 1
       let width = bounds.right - bounds.left + 1
@@ -654,6 +697,8 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
         }
         // CELF: another track's detection alone claims this cell.
         if claimOwner[cell] > 0 && claimOwner[cell] != Int32(id) { continue }
+        // Another track's motion explains this cell clearly better.
+        if let map = motion[id], map[cell] >= motionSeedLimit { continue }
         if seeds[cell] > 0 { conflict[cell] = true }
         seeds[cell] = slot
       }
@@ -669,7 +714,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     if !slots.isEmpty {
       let grown = grow(
         region: support, seeds: seeds, mismatches: mismatches,
-        previous: previous, gates: gates, claims: claimSlots)
+        previous: previous, gates: gates, claims: claimSlots, motion: motionMaps)
       for cell in 0..<cellCount where grown[cell] > 0 {
         labels[cell] = Int32(slots[Int(grown[cell]) - 1])
       }
@@ -681,7 +726,8 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     where component.count >= minimumCells {
       resolveOrphan(
         component, frame: i, labels: &labels, edges: edges,
-        cellScores: cellScores, confident: confident)
+        cellScores: cellScores, confident: confident,
+        predicted: motionEnabled ? predicted : [:])
     }
 
     // Audit: a track whose own region shows two grids is two mosaics.
@@ -711,7 +757,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     let isolated = (0..<cellCount).map { support[$0] && labels[$0] == 0 }
     for piece in components(isolated, eightConnected: true) {
       let box = pixelBox(cellBounds(piece))
-      let track = reidentify(box, lattice: nil, frame: i) ?? newTrack(frame: i, lattice: nil)
+      let track = reidentify(box, lattice: nil, frame: i) ?? newTrack(frame: i, lattice: nil, reason: "isolated piece \(piece.count) cells")
       for cell in piece { labels[cell] = Int32(track.id) }
     }
 
@@ -883,8 +929,26 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
 
   private func resolveOrphan(
     _ component: [Int], frame i: Int, labels: inout [Int32],
-    edges: EdgeMaps?, cellScores: [Int: [Float]], confident: [Bool]
+    edges: EdgeMaps?, cellScores: [Int: [Float]], confident: [Bool],
+    predicted: [Int: [Bool]] = [:]
   ) {
+    // Where tracks cross, cells the growth could not reach mostly lie where
+    // one track was predicted to be: they are that mosaic, not a new one.
+    var bestPredicted: (id: Int, count: Int)?
+    for (id, mask) in predicted {
+      let count = component.reduce(0) { $0 + (mask[$1] ? 1 : 0) }
+      if count > (bestPredicted?.count ?? 0)
+        || (count == bestPredicted?.count && id < bestPredicted!.id)
+      {
+        bestPredicted = (id, count)
+      }
+    }
+    if let bestPredicted, tracks[bestPredicted.id] != nil,
+      Double(bestPredicted.count) >= 0.5 * Double(component.count)
+    {
+      for cell in component { labels[cell] = Int32(bestPredicted.id) }
+      return
+    }
     let bounds = cellBounds(component)
     let box = pixelBox(bounds)
     let fit = edges.flatMap { fitRegion(component, edges: $0) }
@@ -947,7 +1011,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
         var withConfidence = lattice
         withConfidence.r = 0.7
         let track = reidentify(box, lattice: lattice, frame: i)
-          ?? newTrack(frame: i, lattice: withConfidence)
+          ?? newTrack(frame: i, lattice: withConfidence, reason: "orphan grid split")
         created.append(track)
         seedsByTrack.append(cells)
       }
@@ -961,7 +1025,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
       }
       return
     }
-    let track = reidentify(box, lattice: fit, frame: i) ?? newTrack(frame: i, lattice: fit)
+    let track = reidentify(box, lattice: fit, frame: i) ?? newTrack(frame: i, lattice: fit, reason: "orphan \(component.count) cells")
     for cell in component { labels[cell] = Int32(track.id) }
   }
 
@@ -999,8 +1063,13 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     return best
   }
 
-  private func newTrack(frame: Int, lattice: Lattice?) -> Track {
+  private let debugTracks = ProcessInfo.processInfo.environment["MIOH_CELF_DEBUG"] == "1"
+
+  private func newTrack(frame: Int, lattice: Lattice?, reason: String = "") -> Track {
     let track = Track(id: nextID, frame: frame, lattice: lattice)
+    if debugTracks {
+      FileHandle.standardError.write(Data("CELF frame \(frame): new track \(track.id) (\(reason))\n".utf8))
+    }
     nextID += 1
     tracks[track.id] = track
     return track
@@ -1031,29 +1100,11 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     }
     track.splitPending += 1
     guard track.splitPending >= 2 else { return }
-    let keep: Int
-    if let lattice = track.lattice {
-      keep = good.min { lhs, rhs in
-        abs(split.lattices[lhs].px - lattice.px) + abs(split.lattices[lhs].py - lattice.py)
-          < abs(split.lattices[rhs].px - lattice.px) + abs(split.lattices[rhs].py - lattice.py)
-      }!
-    } else {
-      keep = good.max { lhs, rhs in
-        split.labels.filter { $0 == lhs }.count < split.labels.filter { $0 == rhs }.count
-      }!
-    }
-    var members: [Track] = []
+    var lattices: [Lattice] = []
     var seeds: [[Int]] = []
     for index in good {
       var lattice = split.lattices[index]
       lattice.r = 0.7
-      let member: Track
-      if index == keep {
-        track.lattice = lattice
-        member = track
-      } else {
-        member = newTrack(frame: i, lattice: lattice)
-      }
       var seedCells: [Int] = []
       for (position, label) in zip(split.positions, split.labels) where label == index {
         for y in (position.1 + 16) / Self.cellSize..<(position.1 + 48) / Self.cellSize {
@@ -1064,12 +1115,49 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
           }
         }
       }
-      members.append(member)
+      lattices.append(lattice)
       seeds.append(seedCells)
     }
     let assigned = growInside(
-      mask, seeds: seeds, lattices: members.map { $0.lattice },
-      edges: edges, confident: confident)
+      mask, seeds: seeds, lattices: lattices, edges: edges, confident: confident)
+    var keep: Int
+    if let lattice = track.lattice {
+      keep = good.indices.min { lhs, rhs in
+        abs(lattices[lhs].px - lattice.px) + abs(lattices[lhs].py - lattice.py)
+          < abs(lattices[rhs].px - lattice.px) + abs(lattices[rhs].py - lattice.py)
+      }!
+    } else {
+      keep = good.indices.max { lhs, rhs in
+        split.labels.filter { $0 == good[lhs] }.count < split.labels.filter { $0 == good[rhs] }.count
+      }!
+    }
+    if motionEnabled, !track.cells.isEmpty {
+      // The identity stays with the piece where the track was a frame ago
+      // (moved by its velocity): a grid alone does not say which piece is
+      // the old mosaic when several cross.
+      var before = [Bool](repeating: false, count: cellCount)
+      for cell in track.cells {
+        let y = min(gridHeight - 1, max(0, cell / gridWidth + track.vy))
+        let x = min(gridWidth - 1, max(0, cell % gridWidth + track.vx))
+        before[y * gridWidth + x] = true
+      }
+      var overlap = [Int](repeating: 0, count: good.count)
+      for cell in cells where assigned[cell] > 0 && before[cell] {
+        overlap[Int(assigned[cell]) - 1] += 1
+      }
+      if let best = overlap.indices.max(by: { overlap[$0] < overlap[$1] }), overlap[best] > 0 {
+        keep = best
+      }
+    }
+    var members: [Track] = []
+    for index in good.indices {
+      if index == keep {
+        track.lattice = lattices[index]
+        members.append(track)
+      } else {
+        members.append(newTrack(frame: i, lattice: lattices[index], reason: "audit grid split"))
+      }
+    }
     for cell in cells {
       let slot = assigned[cell]
       labels[cell] = Int32(slot > 0 ? members[Int(slot) - 1].id : track.id)
@@ -1126,7 +1214,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
         observations[splitIndex].cells.filter { mask[$0] && !keepCells.contains($0) },
       ]
       guard !seeds[0].isEmpty, !seeds[1].isEmpty else { continue }
-      let newcomer = newTrack(frame: i, lattice: nil)
+      let newcomer = newTrack(frame: i, lattice: nil, reason: "claim split")
       let assigned = growInside(
         mask, seeds: seeds, lattices: [nil, nil], edges: nil, confident: [])
       for cell in region where assigned[cell] == 2 {
@@ -1193,7 +1281,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
 
   private func grow(
     region: [Bool], seeds: [Int32], mismatches: [[Float]?],
-    previous: [Int32], gates: [[Bool]], claims: [Int32]
+    previous: [Int32], gates: [[Bool]], claims: [Int32], motion: [[Float]?] = []
   ) -> [Int32] {
     var labels = [Int32](repeating: 0, count: cellCount)
     var best = [Float](repeating: .infinity, count: cellCount)
@@ -1249,6 +1337,7 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
         if let mismatch = mismatches[slot] { cost += alpha * mismatch[next] }
         if previous[next] != 0 && previous[next] != item.slot { cost += beta }
         if claims[next] > 0 && claims[next] != item.slot { cost += claimCost }
+        if slot < motion.count, let map = motion[slot] { cost += motionWeight * map[next] }
         let total = item.cost + cost
         if total < best[next] {
           best[next] = total
@@ -1331,6 +1420,128 @@ final class MosaicLabelFieldTracker: @unchecked Sendable {
     }
 
     func coversCell(_ cell: Int, gridWidth: Int) -> Bool { cellCovered[cell] }
+  }
+
+  /// Mean luma of each 4x4 cell within reach of the support and of every
+  /// track's last cells; -1 elsewhere.
+  private func measureCellLuma(
+    support: [Bool], trackIDs: [Int], luma: (LabelFieldBox) -> [UInt8]
+  ) -> [Float]? {
+    var bounds = (top: gridHeight, bottom: -1, left: gridWidth, right: -1)
+    func include(_ cell: Int) {
+      let y = cell / gridWidth
+      let x = cell % gridWidth
+      bounds = (min(bounds.top, y), max(bounds.bottom, y), min(bounds.left, x), max(bounds.right, x))
+    }
+    for cell in 0..<cellCount where support[cell] { include(cell) }
+    var reach = 0
+    for id in trackIDs {
+      guard let track = tracks[id] else { continue }
+      for cell in track.cells { include(cell) }
+      reach = max(reach, abs(track.vy), abs(track.vx))
+    }
+    guard bounds.bottom >= 0 else { return nil }
+    // The velocity search reaches 3 cells past the old velocity; the
+    // per-cell comparison adds one neighbour.
+    let margin = reach + 5
+    let top = max(0, bounds.top - margin)
+    let bottom = min(gridHeight - 1, bounds.bottom + margin)
+    let left = max(0, bounds.left - margin)
+    let right = min(gridWidth - 1, bounds.right + margin)
+    let region = LabelFieldBox(
+      left: left * Self.cellSize, top: top * Self.cellSize,
+      right: min(width - 1, (right + 1) * Self.cellSize - 1),
+      bottom: min(height - 1, (bottom + 1) * Self.cellSize - 1))
+    let pixels = luma(region)
+    guard pixels.count == region.width * region.height else { return nil }
+    var means = [Float](repeating: -1, count: cellCount)
+    pixels.withUnsafeBufferPointer { values in
+      for cy in top...bottom {
+        let y0 = cy * Self.cellSize - region.top
+        let y1 = min(region.height, y0 + Self.cellSize)
+        for cx in left...right {
+          let x0 = cx * Self.cellSize - region.left
+          let x1 = min(region.width, x0 + Self.cellSize)
+          guard y1 > y0, x1 > x0 else { continue }
+          var total = 0
+          for y in y0..<y1 {
+            let row = y * region.width
+            for x in x0..<x1 { total += Int(values[row + x]) }
+          }
+          means[cy * gridWidth + cx] = Float(total) / Float((y1 - y0) * (x1 - x0))
+        }
+      }
+    }
+    return means
+  }
+
+  /// For cells inside two or more tracks' reach: how much worse each
+  /// track's velocity explains the cell's 3x3 luma neighbourhood than the
+  /// best track's, in units of `motionScale` luma levels (0 = best, capped).
+  private func motionMismatch(
+    tracks ids: [Int],
+    nearBoxes: [Int: (top: Int, bottom: Int, left: Int, right: Int)],
+    velocity: [Int: (Int, Int)], support: [Bool], before: [Float], now: [Float]
+  ) -> [Int: [Float]] {
+    guard ids.count >= 2 else { return [:] }
+    var reach: [Int: (top: Int, bottom: Int, left: Int, right: Int)] = [:]
+    var count = [UInt8](repeating: 0, count: cellCount)
+    for id in ids {
+      guard let bounds = nearBoxes[id] else { continue }
+      let height = bounds.bottom - bounds.top + 1
+      let width = bounds.right - bounds.left + 1
+      let gateY = max(gateMinimum, Int(gateFraction * Double(height)))
+      let gateX = max(gateMinimum, Int(gateFraction * Double(width)))
+      let box = (
+        top: max(0, bounds.top - gateY), bottom: min(gridHeight - 1, bounds.bottom + gateY),
+        left: max(0, bounds.left - gateX), right: min(gridWidth - 1, bounds.right + gateX))
+      reach[id] = box
+      for y in box.top...box.bottom {
+        for x in box.left...box.right where support[y * gridWidth + x] {
+          count[y * gridWidth + x] &+= 1
+        }
+      }
+    }
+    var distances: [Int: [Float]] = [:]
+    var bestDistance = [Float](repeating: .infinity, count: cellCount)
+    for id in ids {
+      guard let box = reach[id], let (vy, vx) = velocity[id] else { continue }
+      var map = [Float](repeating: .infinity, count: cellCount)
+      for y in box.top...box.bottom {
+        for x in box.left...box.right {
+          let cell = y * gridWidth + x
+          guard count[cell] >= 2 else { continue }
+          var total: Float = 0
+          var used = 0
+          for ny in max(0, y - 1)...min(gridHeight - 1, y + 1) {
+            for nx in max(0, x - 1)...min(gridWidth - 1, x + 1) {
+              let py = ny - vy
+              let px = nx - vx
+              guard py >= 0, py < gridHeight, px >= 0, px < gridWidth else { continue }
+              let current = now[ny * gridWidth + nx]
+              let earlier = before[py * gridWidth + px]
+              guard current >= 0, earlier >= 0 else { continue }
+              total += abs(current - earlier)
+              used += 1
+            }
+          }
+          guard used >= 5 else { continue }
+          let distance = total / Float(used)
+          map[cell] = distance
+          bestDistance[cell] = min(bestDistance[cell], distance)
+        }
+      }
+      distances[id] = map
+    }
+    var result: [Int: [Float]] = [:]
+    for (id, map) in distances {
+      var mismatch = [Float](repeating: 0, count: cellCount)
+      for cell in 0..<cellCount where map[cell].isFinite && bestDistance[cell].isFinite {
+        mismatch[cell] = min(1.5, max(0, map[cell] - bestDistance[cell]) / motionScale)
+      }
+      result[id] = mismatch
+    }
+    return result
   }
 
   private func edgeMaps(support: [Bool], luma: (LabelFieldBox) -> [UInt8]) -> EdgeMaps? {

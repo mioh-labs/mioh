@@ -88,6 +88,22 @@ final class ROIRefineSceneEnhancer: @unchecked Sendable {
   let windowFrames: Int
   /// Step between overlapping window starts (0: chained windows), as LTX_ROI_WINDOW_HOP.
   let windowHop: Int
+  /// Frames a scene takes over from the previous, overlapping clip (`refine(continuation:)`): the clips' overlap is
+  /// at least this long, and a scene that carries on from the clip before starts from what that clip showed instead
+  /// of drawing new detail at every clip boundary. 0 when MIOH_ROI_REFINE_CLIP_CONTINUATION=0 or no continuation.
+  var clipContinuationFrames: Int {
+    Self.clipContinuationFrames(conditionFrames: conditionFrames)
+  }
+  static func clipContinuationFrames(conditionFrames: Int) -> Int {
+    ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_CLIP_CONTINUATION"] == "0" ? 0
+      : conditionFrames <= 0 ? 0 : conditionFrames <= 1 ? 1 : conditionFrames <= 9 ? 9 : 17
+  }
+  /// The first output frame of a finished clip the next one can still take over: the next clip starts `overlap` frames
+  /// before this one ended. Keeping only the last 17 (the longest continuation) lost every carry at an overlap above
+  /// 17 (at overlap 33 no scene carried).
+  static func clipCarryStart(clipFrames: Int, overlap: Int) -> Int {
+    max(0, clipFrames - max(17, overlap))
+  }
   /// CFG / STG / guidance rescale for the server (LTX_ROI_CFG_SCALE ...), as ltx-trainer validation samples with
   /// (3 / 1 / 0.7 there). Default off (1 / 0 / 0). CFG needs constants with context_negative, STG DiT groups with a
   /// self_attn_skip input; each adds one DiT pass per step.
@@ -96,6 +112,14 @@ final class ROIRefineSceneEnhancer: @unchecked Sendable {
   let steps: Int
   /// Whether the refined frames take their coarse colour from the BasicVSR++ crop (matchSwiftVRColour).
   let colourMatch: Bool
+  /// what NativePreviewPipeline's colour match does (MIOH_ROI_REFINE_COLOUR_MODE, default boundary), for the log
+  static var colourMatchLabel: String {
+    switch ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_COLOUR_MODE"] {
+    case "global": return "global shift toward the mosaic"
+    case "mosaic": return "per place (luma from the mosaic, chroma from BasicVSR++)"
+    default: return "original unmasked surroundings (boundary ring)"
+    }
+  }
   /// Correlation of the initial diffusion noise between latent frames (0 = independent). Off for every pack:
   /// 0.85 on the structure-guide pack measured about two thirds of the fine detail of an uncorrelated LTX
   /// restoration without steadier frames.
@@ -215,7 +239,7 @@ final class ROIRefineSceneEnhancer: @unchecked Sendable {
     let ditLabel = (ProcessInfo.processInfo.environment["LTX_ROI_DIT_BACKEND"] ?? manifest?["ditBackend"] as? String) == "mxfp8"
       ? "MXFP8 DiT（全48層常駐）" : "Core AI DiT"
     FileHandle.standardError.write(Data(
-      "ROI Refine: server ready (\(ready)); \(ditLabel) + MLX VAE, \(self.windowFrames)-frame windows\(self.windowHop > 0 ? " overlapping by hop \(self.windowHop) (latents averaged every step)" : ""), \(framesPerSecond) fps; input \(usesStructureGuide ? (guideIsMosaic ? "original mosaic ROI only (BasicVSR++ not run; the guide is the mosaic itself)" : "original mosaic ROI + BasicVSR++ structure guide") : usesOriginalInput ? "original mosaic ROI" : "BasicVSR++ ROI"), internal canvas up to \(self.maximumWindowSide) px, continuation \(self.windowHop > 0 ? 0 : self.conditionFrames) frame(s), \(self.steps) step(s), latent temporal noise correlation \(self.temporalNoiseCorrelation), Apple temporal noise filter \(self.temporalFilter), stabilization radius \(self.stabilizationRadius), frame smoothing \(self.frameSmoothing), colour match \(self.colourMatch ? (self.guideIsMosaic ? "mosaic block means (chroma and luma)" : "original unmasked surroundings") : "off"), CFG \(self.guidance.cfg) STG \(self.guidance.stg) rescale \(self.guidance.rescale), ROI Distill layer \(distill == nil ? "off" : "on crops over \(distillMinimumCrop) px")\n".utf8))
+      "ROI Refine: server ready (\(ready)); \(ditLabel) + MLX VAE, \(self.windowFrames)-frame windows\(self.windowHop > 0 ? " overlapping by hop \(self.windowHop) (latents averaged every step)" : ""), \(framesPerSecond) fps; input \(usesStructureGuide ? (guideIsMosaic ? "original mosaic ROI only (BasicVSR++ not run; the guide is the mosaic itself)" : "original mosaic ROI + BasicVSR++ structure guide") : usesOriginalInput ? "original mosaic ROI" : "BasicVSR++ ROI"), internal canvas up to \(self.maximumWindowSide) px, continuation \(self.windowHop > 0 ? 0 : self.conditionFrames) frame(s), \(self.steps) step(s), latent temporal noise correlation \(self.temporalNoiseCorrelation), Apple temporal noise filter \(self.temporalFilter), stabilization radius \(self.stabilizationRadius), frame smoothing \(self.frameSmoothing), clip continuation \(self.clipContinuationFrames) frame(s)\(self.windowHop > 0 ? " (clips up to one window long)" : ""), colour match \(self.colourMatch ? Self.colourMatchLabel : "off"), CFG \(self.guidance.cfg) STG \(self.guidance.stg) rescale \(self.guidance.rescale), ROI Distill layer \(distill == nil ? "off" : "on crops over \(distillMinimumCrop) px")\n".utf8))
   }
 
   /// TMPDIR / TEMP / TMP for the server: the per-user temporary directory on the boot volume. mioh points the
@@ -328,7 +352,8 @@ final class ROIRefineSceneEnhancer: @unchecked Sendable {
   /// `restoredSide` (`structureGuideInputSide`).
   func refine(
     restored: [Float16], restoredSide: Int = 256, structureGuide: [Float16]? = nil, masks: [[Float]],
-    frameCount: Int, aspect: Double, cropSide: Int, noiseOffsetFrames: Int? = nil
+    frameCount: Int, aspect: Double, cropSide: Int, noiseOffsetFrames: Int? = nil,
+    continuation: [Float16]? = nil, continuationFrames: Int = 0
   ) async throws -> [Float16]? {
     let outputSide = outputSide(cropSide: cropSide)
     let plane = 256 * 256
@@ -348,18 +373,19 @@ final class ROIRefineSceneEnhancer: @unchecked Sendable {
     let restoredURL = base.appendingPathExtension("f16"), maskURL = base.appendingPathExtension("f32")
     let outputURL = base.appendingPathExtension("out.f16"), guideURL = base.appendingPathExtension("guide.f16")
     let requestURL = base.appendingPathExtension("request.json")
+    let carryURL = base.appendingPathExtension("carry.f16")
     defer {
       // Debug: MIOH_ROI_REFINE_KEEP_DIR keeps each scene's server request, inputs and raw output there.
       if let keep = ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_KEEP_DIR"], !keep.isEmpty {
         let directory = URL(fileURLWithPath: keep, isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for url in [restoredURL, maskURL, outputURL, guideURL, requestURL]
+        for url in [restoredURL, maskURL, outputURL, guideURL, requestURL, carryURL]
         where FileManager.default.fileExists(atPath: url.path) {
           try? FileManager.default.moveItem(
             at: url, to: directory.appendingPathComponent(url.lastPathComponent))
         }
       }
-      for url in [restoredURL, maskURL, outputURL, guideURL, requestURL] {
+      for url in [restoredURL, maskURL, outputURL, guideURL, requestURL, carryURL] {
         try? FileManager.default.removeItem(at: url)
       }
     }
@@ -379,6 +405,15 @@ final class ROIRefineSceneEnhancer: @unchecked Sendable {
     // where the scene starts in the whole video: the generation noise follows the video's time, so two clips that
     // overlap in the video start from the same noise there
     if let noiseOffsetFrames { request["noiseOffset"] = max(0, noiseOffsetFrames) }
+    // what the previous clip already showed at the scene's first frames, sampled like `restored`: the server keeps
+    // them in the first window, so the scene carries on from them
+    if let continuation, continuationFrames > 0, continuationFrames < frameCount,
+      continuation.count == continuationFrames * 3 * restoredPlane
+    {
+      try continuation.withUnsafeBytes { try Data($0).write(to: carryURL) }
+      request["continuation"] = carryURL.path
+      request["continuationFrames"] = continuationFrames
+    }
     var line = try JSONSerialization.data(withJSONObject: request)
     if ProcessInfo.processInfo.environment["MIOH_ROI_REFINE_KEEP_DIR"]?.isEmpty == false {
       try? line.write(to: requestURL)

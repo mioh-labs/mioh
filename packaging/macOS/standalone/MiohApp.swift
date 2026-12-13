@@ -1187,14 +1187,26 @@ final class RestorationRunner: ObservableObject {
         || normalizedRangeEndSeconds < sourceDurationSeconds - 0.000_5)
   }
 
+  private let rangeMemory = MiohRangeMemory()
+
+  /// Saves the range the user just chose for this video.
+  private func rememberRange() {
+    guard let inputURL, sourceDurationSeconds > 0 else { return }
+    rangeMemory.store(
+      start: normalizedRangeStartSeconds, end: normalizedRangeEndSeconds,
+      duration: sourceDurationSeconds, for: inputURL)
+  }
+
   func selectFullVideoRange() {
     rangeStartSeconds = 0
     rangeEndSeconds = sourceDurationSeconds
+    rememberRange()
   }
 
   func setRangeStartSeconds(_ value: Double) {
     guard value.isFinite else { return }
     rangeStartSeconds = min(max(0, value), max(0, normalizedRangeEndSeconds - 0.05))
+    rememberRange()
   }
 
   func setSelectedRangeDurationSeconds(_ value: Double) {
@@ -1203,6 +1215,7 @@ final class RestorationRunner: ObservableObject {
     guard available > 0 else { return }
     rangeEndSeconds = normalizedRangeStartSeconds
       + min(max(min(0.05, available), value), available)
+    rememberRange()
   }
 
   func setRangeEndSeconds(_ value: Double) {
@@ -1211,6 +1224,7 @@ final class RestorationRunner: ObservableObject {
       max(normalizedRangeStartSeconds + 0.05, value),
       sourceDurationSeconds
     )
+    rememberRange()
   }
 
   /// The output file that already exists for a single-file input (nil when none, or for folder batches).
@@ -1807,8 +1821,9 @@ final class RestorationRunner: ObservableObject {
         switch probed {
         case .success(let info):
           self.sourceInfo = info
-          self.rangeStartSeconds = 0
-          self.rangeEndSeconds = max(0, info.durationSeconds)
+          let saved = self.rangeMemory.range(for: url, duration: info.durationSeconds)
+          self.rangeStartSeconds = saved?.start ?? 0
+          self.rangeEndSeconds = saved?.end ?? max(0, info.durationSeconds)
         case .failure(let message):
           self.sourceInfoFailure = message
         }
@@ -5538,6 +5553,7 @@ struct ContentView: View {
             MiohVideoRangeSelector(
               url: input,
               duration: runner.sourceDurationSeconds,
+              frameRate: runner.sourceInfo?.frameRate ?? 0,
               start: runner.normalizedRangeStartSeconds,
               end: runner.normalizedRangeEndSeconds,
               isDisabled: runner.isRunning || cluster.isRunning,

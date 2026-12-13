@@ -26,6 +26,24 @@ class RestorationColourTests(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stderr)
             subprocess.run([str(directory / 'main')], check=True)
 
+    def test_the_temporal_median_drops_a_two_frame_spike_and_keeps_a_lasting_change(self):
+        self.run_harness(r'''
+  // one channel of 4 cells: 1 level every frame, a 2-frame spike of 30 at frames 5-6, then a lasting step to 10
+  var shifts:[[[Float]]?] = (0..<16).map { i in [[Float](repeating: i >= 11 ? 10 : (i == 5 || i == 6) ? 30 : 1, count:4)] }
+  shifts[2] = nil
+  let out = ROIRefineRestorationColour.temporalMedian(shifts, radius:2)
+  precondition(out[2] == nil, "a frame without a shift keeps none")
+  for i in [4,5,6,7] { precondition(out[i]![0][0] == 1, "spike at \(i): \(out[i]![0][0])") }
+  for i in 13..<16 { precondition(out[i]![0][0] == 10, "step at \(i)") }
+  let same = ROIRefineRestorationColour.temporalMedian(shifts, radius:0)
+  precondition(same[5]![0][0] == 30, "radius 0 leaves the shifts alone")
+''')
+
+    def test_the_boundary_colour_match_takes_the_median_of_neighbouring_frames(self):
+        pipeline = PIPELINE.read_text()
+        self.assertIn('ROIRefineRestorationColour.temporalMedian(measured, radius: Self.roiRefineColourMedianFrames)', pipeline)
+        self.assertIn('"MIOH_ROI_REFINE_COLOUR_MEDIAN"].flatMap(Int.init) ?? 2', pipeline)
+
     def test_uniform_shift_is_removed_at_every_side(self):
         self.run_harness(r'''
   let g=256
