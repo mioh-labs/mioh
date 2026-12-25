@@ -87,3 +87,28 @@ free with every frame rate (~100 GiB with one). The finished pack is about 65 Gi
 rate. A video at a frame rate you did not prepare cannot use the pack. Interrupted runs reuse finished
 files. The pack is written to `~/Library/Application Support/mioh/ROIRefine/mioh-sulphur-v6-step3000-mxfp8`
 unless `--pack` is given. Select the printed folder in 復元 → ROIエンハンサー → ROI Refine.
+
+## kiyo-ltx ROI Refine pack, INT8 (macOS 27+)
+
+kiyo-ltx (kukkiri, `treehog/kukkiri` on Hugging Face) restores mosaics with Lightricks' LTX-2.5. Its weights are
+public. `build-kiyo-ltx-int8.zsh` downloads the shared LTX-2.5 22B distilled transformer (int8, 13.4 GB), the
+kiyo-ltx-v1.2 IC-LoRA (1.3 GB), kiyo's VAE and its restore prompt, bakes the LoRA into the weights on your Mac and
+writes the 48 layers as INT8 (MLX 8-bit affine, groups of 128). It uses the stock LTX decoder: no PrunaVAED weights are
+downloaded or shipped. The pack restores 512 px windows in two steps (CFG 1, STG 0), as kukkiri does.
+
+```zsh
+./build-kiyo-ltx-int8.zsh --app /Applications/mioh-universal.app                  # every frame rate
+./build-kiyo-ltx-int8.zsh --app /Applications/mioh-universal.app --fps 29.970     # one frame rate
+./build-kiyo-ltx-int8.zsh --app /Applications/mioh-universal.app --model kiyo-ltx-v1.1
+./build-kiyo-ltx-int8.zsh --app /Applications/mioh-universal.app --verify-only
+```
+
+Plan for ~45 GiB free; the finished pack is ~25 GiB and is written to
+`~/Library/Application Support/mioh/ROIRefine/mioh-kiyo-ltx-v1.2-int8` unless `--pack` is given. The downloads
+(`downloads-kiyo-ltx` in the same folder) can be deleted afterwards. Downloads are checked against known SHA-256
+values. The weights are a derivative of LTX-2.x under the LTX-2.x Community License (copied into the pack); content
+made with them must be disclosed as machine generated wherever it is published.
+
+The ROI Refine server (`bin/`, `kernels-direct.metallib`) comes from `okatti/mioh-roi-refine` (gated: request access,
+then `hf auth login` or set `HF_TOKEN`), unless `--support PATH` names a folder that holds them. The server must know
+the INT8 pack format; the script stops with a message if it does not.

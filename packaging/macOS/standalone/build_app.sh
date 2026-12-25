@@ -281,6 +281,7 @@ if [[ "$COREAI_DISTRIBUTION" == "portable" && -d "$MODEL_TOOLS_SOURCE" ]]; then
     combine_roi_mxfp8_layers.py
     assemble_roi_mxfp8_pack.py
     assemble_roi_baked_pack.py
+    assemble_kiyo_ltx_int8_pack.py
     probe_coreai_mx_metal.py
   )
   mkdir -p "$RESOURCES/model-tools/scripts/apple"
@@ -294,7 +295,8 @@ chmod +x \
     "$RESOURCES/model-tools/install-swiftvr-models.zsh" \
     "$RESOURCES/model-tools/install-roi-refine.zsh" \
     "$RESOURCES/model-tools/build-roi-refine-v6.zsh" \
-    "$RESOURCES/model-tools/build-roi-refine-v14d.zsh"
+    "$RESOURCES/model-tools/build-roi-refine-v14d.zsh" \
+    "$RESOURCES/model-tools/build-kiyo-ltx-int8.zsh"
 fi
 
 if [[ "$MIOH_MODELESS_DISTRIBUTION" != 1 ]]; then
@@ -907,9 +909,11 @@ if [[ "$COREAI_DISTRIBUTION" == "portable" ]]; then
     "$RESOURCES/model-tools/install-roi-refine.zsh"
     "$RESOURCES/model-tools/build-roi-refine-v6.zsh"
     "$RESOURCES/model-tools/build-roi-refine-v14d.zsh"
+    "$RESOURCES/model-tools/build-kiyo-ltx-int8.zsh"
     "$RESOURCES/model-tools/scripts/apple/export_ltx23_dit_block_coreai.py"
     "$RESOURCES/model-tools/scripts/apple/prepare_roi_mxfp8_layer.py"
     "$RESOURCES/model-tools/scripts/apple/assemble_roi_baked_pack.py"
+    "$RESOURCES/model-tools/scripts/apple/assemble_kiyo_ltx_int8_pack.py"
     "$RESOURCES/model-tools/scripts/apple/probe_coreai_mx_metal.py"
     "$RESOURCES/model-tools/scripts/apple/export_ltx23_roi_refine_constants.py"
     "$RESOURCES/model-tools/scripts/apple/run_ltx23_roi_refine_coreai.py"
@@ -986,6 +990,7 @@ if [[ -d "$RESOURCES/model-tools" ]]; then
   ln -s "model-tools/install-swiftvr-models.zsh" "$DMG_ROOT/install-swiftvr-models.zsh"
   ln -s "model-tools/install-roi-refine.zsh" "$DMG_ROOT/install-roi-refine.zsh"
   ln -s "model-tools/build-roi-refine-v14d.zsh" "$DMG_ROOT/build-roi-refine-v14d.zsh"
+  ln -s "model-tools/build-kiyo-ltx-int8.zsh" "$DMG_ROOT/build-kiyo-ltx-int8.zsh"
 fi
 diskutil image create from \
   --volumeName "$APP_BASENAME" \

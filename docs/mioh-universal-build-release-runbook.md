@@ -150,8 +150,13 @@ is missing:
 ```text
 download-mioh-models.zsh -> model-tools/download-mioh-models.zsh
 convert-mioh-models.zsh  -> model-tools/convert-mioh-models.zsh
+build-kiyo-ltx-int8.zsh  -> model-tools/build-kiyo-ltx-int8.zsh
 Applications             -> /Applications
 ```
+
+`build-kiyo-ltx-int8.zsh` builds the kiyo-ltx INT8 ROI Refine pack on the user's Mac (see the model-tools README); the
+build fails if it or `assemble_kiyo_ltx_int8_pack.py` is missing. It downloads the public `treehog/kukkiri` weights
+itself; the DMG carries none of them.
 
 The release suffix is already set by `build_universal_app.sh`. If a future
 release changes it, update that script and the manual together, rebuild, and
@@ -175,6 +180,12 @@ cmp -s \
 cmp -s \
   packaging/macOS/standalone/model-tools/convert-mioh-models.zsh \
   "$APP/Contents/Resources/model-tools/convert-mioh-models.zsh"
+cmp -s \
+  packaging/macOS/standalone/model-tools/build-kiyo-ltx-int8.zsh \
+  "$APP/Contents/Resources/model-tools/build-kiyo-ltx-int8.zsh"
+cmp -s \
+  scripts/apple/assemble_kiyo_ltx_int8_pack.py \
+  "$APP/Contents/Resources/model-tools/scripts/apple/assemble_kiyo_ltx_int8_pack.py"
 ```
 
 Verify the disk image before publishing:
