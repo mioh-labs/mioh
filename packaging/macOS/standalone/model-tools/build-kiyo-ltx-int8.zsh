@@ -56,8 +56,9 @@ usage: build-kiyo-ltx-int8.zsh [options]
   --downloads PATH     existing folder holding the Hugging Face files of treehog/kukkiri (shared/, ltx-v1/, ltx-v1.2/)
   --ltx-source PATH    existing Lightricks/LTX-2 checkout
   --support PATH       folder holding bin/ (the ROI Refine server) and kernels-direct.metallib. The server must know
-                       the INT8 pack format. Default: downloaded from okatti/mioh-roi-refine (gated: request access
-                       there, then `hf auth login` or set HF_TOKEN)
+                       the INT8 pack format. Default: the server inside mioh Universal (model-tools/roi-refine-server),
+                       else downloaded from okatti/mioh-roi-refine (gated: request access there, then
+                       `hf auth login` or set HF_TOKEN)
   --group 64|128       INT8 group size (default 128: 8.5 bits per weight with MLX's scales and biases)
   --python PATH        Python with torch, safetensors and huggingface_hub (default: the app's)
   --tools PATH         folder holding scripts/apple (default: the app's model-tools)
@@ -68,7 +69,7 @@ usage: build-kiyo-ltx-int8.zsh [options]
 
 Requires Apple Silicon and macOS 27+. Downloads ~15 GiB (the 13.4 GB LTX-2.5 int8 transformer, kiyo's 1.3 GB LoRA, its
 1.5 GB VAE and a prompt embedding from huggingface.co/treehog/kukkiri) and needs ~45 GiB free. The
-finished pack is ~25 GiB. The downloads can be deleted afterwards. The pack is outside the app and survives updates.
+finished pack is ~20 GiB with every frame rate (~16 GiB with one). The downloads can be deleted afterwards. The pack is outside the app and survives updates.
 The weights are a derivative of LTX-2.x under the LTX-2.x Community License (copied into the pack): outputs must be
 disclosed as machine generated wherever you share them.
 EOF
@@ -118,7 +119,7 @@ PACK="${${PACK:-$WORKSPACE/$PACK_NAME}:A}"
 DOWNLOADS="${${DOWNLOADS:-$WORKSPACE/downloads-kiyo-ltx}:A}"
 LTX_SOURCE="${${LTX_SOURCE:-$WORKSPACE/LTX-2}:A}"
 SUPPORT_DOWNLOADS="$WORKSPACE/downloads"
-SUPPORT="${${SUPPORT:-$SUPPORT_DOWNLOADS/$SUPPORT_DIR}:A}"
+[[ -z "$SUPPORT" ]] || SUPPORT="${SUPPORT:A}"
 
 verify_pack() {
   local directory="$1" window folder rate layer found=0
@@ -185,6 +186,14 @@ else
 fi
 export PYTHONUNBUFFERED=1
 PY="$PYTHON"
+# The server (bin/ and kernels-direct.metallib): the INT8-capable one shipped inside mioh Universal, unless --support
+if [[ -z "$SUPPORT" ]]; then
+  if [[ -x "$TOOLS/roi-refine-server/bin/ltx-video-native" ]]; then
+    SUPPORT="$TOOLS/roi-refine-server"
+  else
+    SUPPORT="$SUPPORT_DOWNLOADS/$SUPPORT_DIR"
+  fi
+fi
 for script in assemble_kiyo_ltx_int8_pack.py export_ltx23_dit_block_coreai.py export_ltx23_roi_refine_constants.py \
   run_ltx23_roi_refine_coreai.py; do
   [[ -f "$TOOLS/scripts/apple/$script" ]] || die "this build lacks the kiyo-ltx converter $script; update mioh Universal"
@@ -340,6 +349,7 @@ mkdir -p "${PACK:h}"
 "$PY" "$TOOLS/scripts/apple/assemble_kiyo_ltx_int8_pack.py" --transformer "$TRANSFORMER" --lora "$LORA" \
   --prompt-embedding "$PROMPT" --vae "$VAE" --constants "$BUILD/constants" --support "$SUPPORT" \
   --license "$DOWNLOADS/$LICENSE_DIR/LICENSE-LTX-2.x.txt" --name "$MODEL" --group "$GROUP" --output "$PACK"
+xattr -dr com.apple.quarantine "$PACK/bin" 2>/dev/null || true
 verify_pack "$PACK"
 (( KEEP_WORK )) || rm -rf "$BUILD"
 log "ready. In mioh Universal choose ROI enhancer ROI Refine, then select: $PACK"

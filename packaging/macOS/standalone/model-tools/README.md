@@ -103,12 +103,18 @@ downloaded or shipped. The pack restores 512 px windows in two steps (CFG 1, STG
 ./build-kiyo-ltx-int8.zsh --app /Applications/mioh-universal.app --verify-only
 ```
 
-Plan for ~45 GiB free; the finished pack is ~25 GiB and is written to
+Plan for ~45 GiB free; the finished pack is ~20 GiB with every frame rate (~16 GiB with one) and is written to
 `~/Library/Application Support/mioh/ROIRefine/mioh-kiyo-ltx-v1.2-int8` unless `--pack` is given. The downloads
 (`downloads-kiyo-ltx` in the same folder) can be deleted afterwards. Downloads are checked against known SHA-256
 values. The weights are a derivative of LTX-2.x under the LTX-2.x Community License (copied into the pack); content
 made with them must be disclosed as machine generated wherever it is published.
 
-The ROI Refine server (`bin/`, `kernels-direct.metallib`) comes from `okatti/mioh-roi-refine` (gated: request access,
-then `hf auth login` or set `HF_TOKEN`), unless `--support PATH` names a folder that holds them. The server must know
-the INT8 pack format; the script stops with a message if it does not.
+The ROI Refine server that reads INT8 packs ships inside mioh Universal, in `model-tools/roi-refine-server` (`bin/`,
+`kernels-direct.metallib`). It is built from https://github.com/mioh-labs/ltx-video-swift-mlx (MIT) and carries no
+weights. `--support PATH` names another folder that holds them. Without the bundled server and without `--support`,
+the script falls back to `okatti/mioh-roi-refine` (gated: request access, then `hf auth login` or set `HF_TOKEN`).
+The server must know the INT8 pack format (`mioh-int8-affine-v1`); the script stops with a message if it does not.
+
+To build the Universal app with this server, point `MIOH_ROI_SERVER_DIR` at a folder with `bin/ltx-video`,
+`bin/ltx-video-native`, `bin/mlx-swift_Cmlx.bundle`, `bin/mlx-default.metallib`, `bin/encoder-winograd.metallib`,
+`kernels-direct.metallib` and `LICENSE`. `build_app.sh` refuses a server that does not contain the INT8 format name.

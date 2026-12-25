@@ -37,14 +37,14 @@ This repository is the public source/distribution repository for the macOS build
 
 ## Download
 
-Download `mioh-universal-0.14.3-025-unsigned.dmg` from the
-[`v0.14.3-025` release](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-025).
-This release remembers the processing range of each video and lets you type it
-as H:M:S, seconds or frame numbers. ROI Refine carries a scene on from the
-previous clip's last frames, matches the boundary colour of BasicVSR++-guided
-packs with a median over neighbouring frames, and the CELF tracker tells
-crossing mosaics apart by their motion. Anamorphic video is decoded at its
-display size. Model weights are not bundled.
+Download `mioh-universal-0.14.3-026-unsigned.dmg` from the
+[`v0.14.3-026` release](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-026).
+This release builds a kiyo-ltx INT8 ROI Refine pack on your Mac with
+`build-kiyo-ltx-int8.zsh`: the app now carries the ROI Refine server that reads
+INT8 packs, so no Hugging Face login is needed. It uses the stock LTX decoder
+(no PrunaVAED). The server source is
+[mioh-labs/ltx-video-swift-mlx](https://github.com/mioh-labs/ltx-video-swift-mlx).
+Model weights are not bundled.
 
 Large DMG files are distributed through GitHub Releases.
 
@@ -65,7 +65,7 @@ The build creates:
 
 ```text
 build/macos-standalone-universal/mioh-universal.app
-build/macos-standalone-universal/mioh-universal-0.14.3-025-unsigned.dmg
+build/macos-standalone-universal/mioh-universal-0.14.3-026-unsigned.dmg
 ```
 
 See [packaging/macOS/README.md](packaging/macOS/README.md) for full build

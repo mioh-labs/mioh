@@ -297,6 +297,23 @@ chmod +x \
     "$RESOURCES/model-tools/build-roi-refine-v6.zsh" \
     "$RESOURCES/model-tools/build-roi-refine-v14d.zsh" \
     "$RESOURCES/model-tools/build-kiyo-ltx-int8.zsh"
+  # The ROI Refine server that reads INT8 packs (built from mioh-labs/ltx-video-swift-mlx): a folder with bin/ and
+  # kernels-direct.metallib. build-kiyo-ltx-int8.zsh uses it unless --support names another. Not set: none is shipped.
+  if [[ -n "${MIOH_ROI_SERVER_DIR:-}" ]]; then
+    for server_file in bin/ltx-video bin/ltx-video-native bin/mlx-swift_Cmlx.bundle kernels-direct.metallib LICENSE; do
+      if [[ ! -e "$MIOH_ROI_SERVER_DIR/$server_file" ]]; then
+        print -u2 "MIOH_ROI_SERVER_DIR lacks $server_file: $MIOH_ROI_SERVER_DIR"
+        exit 1
+      fi
+    done
+    if ! LC_ALL=C grep -aq "mioh-int8-affine-v1" "$MIOH_ROI_SERVER_DIR/bin/ltx-video-native"; then
+      print -u2 "MIOH_ROI_SERVER_DIR holds a server that does not read INT8 packs: $MIOH_ROI_SERVER_DIR"
+      exit 1
+    fi
+    ditto "$MIOH_ROI_SERVER_DIR" "$RESOURCES/model-tools/roi-refine-server"
+    chmod +x "$RESOURCES/model-tools/roi-refine-server/bin/ltx-video" \
+      "$RESOURCES/model-tools/roi-refine-server/bin/ltx-video-native"
+  fi
 fi
 
 if [[ "$MIOH_MODELESS_DISTRIBUTION" != 1 ]]; then

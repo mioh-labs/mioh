@@ -1,9 +1,9 @@
 # mioh ユーザーマニュアル
 
-バージョン 0.14.3-025
+バージョン 0.14.3-026
 
 対象: mioh-universal for macOS
-改訂日: 2026年12月13日
+改訂日: 2026年12月25日
 
 ## 1. miohについて
 
@@ -23,7 +23,7 @@ miohは、動画内のモザイク領域を検出し、復元モデルで処理�
 
 ## 2. インストールと起動
 
-1. [miohのv0.14.3-025リリース](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-025)から`mioh-universal-0.14.3-025-unsigned.dmg`を入手します。
+1. [miohのv0.14.3-026リリース](https://github.com/mioh-labs/mioh/releases/tag/v0.14.3-026)から`mioh-universal-0.14.3-026-unsigned.dmg`を入手します。
 2. `mioh-universal.app`を`Applications`へドラッグします。
 3. 次節のモデルダウンロードと変換を完了します。
 4. Applicationsフォルダからmiohを起動します。
@@ -114,6 +114,15 @@ zsh "$APP/Contents/Resources/model-tools/build-roi-refine-v14d.zsh" --model v14d
 
 46 GBのチェックポイントと、サーバー・デコーダーなどの補助ファイルをダウンロードし、`SHA256SUMS`で照合してから、MXFP8への変換と窓ごとの定数の書き出しを行います。空き容量の目安は、フレームレート1種類で約70 GiB、1種類増えるごとに約3.3 GiBです。できあがるパックは、1種類で約18 GiBです。チェックポイントと作業ファイルは、完了後に削除できます。サーバーのソースは https://github.com/mioh-labs/ltx-video-swift-mlx にあります。
 
+kiyo-ltx（LTX-2.5 22B distilledにkiyoのIC-LoRAを適用したもの）を使う場合は、`build-kiyo-ltx-int8.zsh`で、INT8（MLX 8-bit affine）のパックをこのMacで作ります。PrunaVAEDは使わず、LTX標準のデコーダーを使います。重みは公開リポジトリ`treehog/kukkiri`の固定リビジョンから取得し、SHA-256で照合します。Hugging Faceのログインは要りません。INT8パックを読むROI Refineサーバーは、このアプリに同梱されています（`model-tools/roi-refine-server`）。
+
+```zsh
+APP=/Applications/mioh-universal.app
+zsh "$APP/Contents/Resources/model-tools/build-kiyo-ltx-int8.zsh" --app "$APP" --fps 29.970
+```
+
+`--model`は`kiyo-ltx-v1.2`（既定）と`kiyo-ltx-v1.1`から選びます。2ステップ（CFG 1・STG 0）のパックです。空き容量の目安は、ダウンロードを含めて約45 GiBです。できあがるパックは、全フレームレートで約20 GiB、`--fps 29.970`のように1種類に絞ると約16 GiBです。ダウンロードしたファイルは、完了後に削除できます。この重みはLTX-2.xのCommunity Licenseに従います（上のAttachment Aの注意も同じです）。
+
 標準の保存先は`~/Library/Application Support/mioh/ROIRefine/`です。完了時に表示されたフォルダを、復元タブのROIエンハンサー → ROI Refineで選びます。
 
 パックが推奨するステップ数とガイダンス（CFG・STG・補正）を持っている場合は、ROI Refineの設定に「このパックのおすすめ」の選択が出ます。選ぶと変わるのはこの4つだけで、選ぶまで現在の設定は変わりません。推奨はパックの`roi-refine-pack.json`の`presets`に、`name`、`steps`、`cfg`、`stg`、`rescale`として書きます。
@@ -145,13 +154,13 @@ uv run --no-project --python 3.12 --with reportlab \
 zsh packaging/macOS/standalone/build_universal_app.sh
 ```
 
-成果物は`build/macos-standalone-universal/mioh-universal.app`と`build/macos-standalone-universal/mioh-universal-0.14.3-025-unsigned.dmg`です。ビルドはモデルなしの配布物を作成します。モデルを使うMacでは、アプリのインストール後に2.1節のダウンロード・変換を行ってください。ビルド用スクリプトはアプリ本体とCore AIヘルパーを別々のmacOSターゲット向けにコンパイルします。
+成果物は`build/macos-standalone-universal/mioh-universal.app`と`build/macos-standalone-universal/mioh-universal-0.14.3-026-unsigned.dmg`です。ビルドはモデルなしの配布物を作成します。モデルを使うMacでは、アプリのインストール後に2.1節のダウンロード・変換を行ってください。ビルド用スクリプトはアプリ本体とCore AIヘルパーを別々のmacOSターゲット向けにコンパイルします。
 
 ビルド後は次を確認します。`hdiutil verify`の成功に加え、アプリ内のPythonと2本のモデルツールが存在することが重要です。
 
 ```zsh
 APP=build/macos-standalone-universal/mioh-universal.app
-DMG=build/macos-standalone-universal/mioh-universal-0.14.3-025-unsigned.dmg
+DMG=build/macos-standalone-universal/mioh-universal-0.14.3-026-unsigned.dmg
 test -x "$APP/Contents/Resources/runtime/bin/python3.12"
 test -f "$APP/Contents/Resources/model-tools/download-mioh-models.zsh"
 test -f "$APP/Contents/Resources/model-tools/convert-mioh-models.zsh"
@@ -571,4 +580,4 @@ ROIエンハンサー強度、テクスチャ、ディテール、シャープ�
 | メモリ | 掃除間隔1、空き4GB、MPS比率0.46 |
 | 再生 | バッファ8秒、通常、SBS左右、左目、視野角60度 |
 
-本マニュアルのインストール・ビルド・モデル導入手順はmioh-universal 0.14.3-025の配布スクリプトを基準にしています。画面項目は配布版や選択したモデルにより異なる場合があります。
+本マニュアルのインストール・ビルド・モデル導入手順はmioh-universal 0.14.3-026の配布スクリプトを基準にしています。画面項目は配布版や選択したモデルにより異なる場合があります。
